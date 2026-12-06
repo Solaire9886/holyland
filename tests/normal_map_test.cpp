@@ -117,6 +117,17 @@ int main() {
     CHECK(rough(sat[0]) > rough(flat_grey[0]));
     CHECK(spec(sat[0]) < spec(flat_grey[0]));
 
+    // Dark low-contrast seam (typical 4-bit PS2 range 25..95) still yields strong relief and roughness contrast
+    std::vector<uint32_t> dark_stone(16 * 16, grey(95));
+    for (uint32_t y = 0; y < 16; y++) {
+        dark_stone[y * 16 + 7] = grey(25);
+        dark_stone[y * 16 + 8] = grey(25);
+    }
+    auto dark_mat = scn::normal_map_from(dark_stone, wrapped16, 4.0f);
+    CHECK(nx(dark_mat[8 * 16 + 6]) > 15);
+    CHECK(nx(dark_mat[8 * 16 + 9]) < -15);
+    CHECK(rough(dark_mat[8 * 16 + 7]) > rough(dark_mat[8 * 16 + 0]) + 15);
+
     // Halved: sizes preserved, flat stays identical, opposite slopes cancel AND widen roughness
     const uint32_t flat_sample = packed_mat(128, 128, 128, 140);
     auto half = scn::normal_map_halved(std::vector<uint32_t>(64, flat_sample), 8, 8);
