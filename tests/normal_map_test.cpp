@@ -1,4 +1,4 @@
-// Normal maps from brightness (port/gs/scene/normal_map.h)
+// Packed material maps (Nx, Ny, roughness, specular) derived from texture colour/brightness (port/gs/scene/normal_map.h)
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -17,14 +17,26 @@ int failures = 0;
         }                                                                 \
     } while (0)
 
+uint32_t rgba(uint32_t r, uint32_t g, uint32_t b) {
+    return (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16) | 0xFF000000u;
+}
 uint32_t grey(uint32_t v) {
-    return v | v << 8 | v << 16 | 0xFF000000u;
+    return rgba(v, v, v);
+}
+uint32_t packed_mat(uint32_t x, uint32_t y, uint32_t r, uint32_t s) {
+    return (x & 0xFF) | ((y & 0xFF) << 8) | ((r & 0xFF) << 16) | ((s & 0xFF) << 24);
 }
 int nx(uint32_t c) {
     return int(c & 0xFF) - 128;
 }
 int ny(uint32_t c) {
     return int((c >> 8) & 0xFF) - 128;
+}
+uint32_t rough(uint32_t c) {
+    return (c >> 16) & 0xFF;
+}
+uint32_t spec(uint32_t c) {
+    return (c >> 24) & 0xFF;
 }
 
 // 8 x 8, brighter along U (or along V)
@@ -38,36 +50,90 @@ std::vector<uint32_t> ramp(bool along_u) {
     return t;
 }
 
+// 16 x 16: bright stone face with a dark vertical mortar seam down the centre
+std::vector<uint32_t> stone_with_seam() {
+    std::vector<uint32_t> t(16 * 16, grey(180));
+    for (uint32_t y = 0; y < 16; y++) {
+        t[y * 16 + 7] = grey(24);
+        t[y * 16 + 8] = grey(24);
+    }
+    return t;
+}
+
+// 16 x 16: alternating 1-pixel checker grain around mid-grey
+std::vector<uint32_t> grainy() {
+    std::vector<uint32_t> t(16 * 16);
+    for (uint32_t y = 0; y < 16; y++) {
+        for (uint32_t x = 0; x < 16; x++) {
+            t[y * 16 + x] = grey(((x + y) & 1) ? 160 : 80);
+        }
+    }
+    return t;
+}
+
 } // namespace
 
 int main() {
     using scn::Edge;
     const scn::HeightMap wrapped = {8, 8, Edge::wrap, Edge::wrap}, clamped = {8, 8, Edge::clamp, Edge::clamp};
+    const scn::HeightMap wrapped16 = {16, 16, Edge::wrap, Edge::wrap};
 
-    for (uint32_t c : scn::normal_map_from(std::vector<uint32_t>(64, grey(90)), wrapped, 4.0f)) {
-        CHECK(c == 0xFFFF8080u);
+    // Flat uniform grey: zero normal slope, consistent baseline roughness and dielectric specular
+    auto flat_grey = scn::normal_map_from(std::vector<uint32_t>(64, grey(90)), wrapped, 4.0f);
+    CHECK(flat_grey.size() == 64);
+    for (uint32_t c : flat_grey) {
+        CHECK(nx(c) == 0 && ny(c) == 0);
+        CHECK(rough(c) >= 140 && rough(c) <= 175);
+        CHECK(spec(c) >= 100 && spec(c) <= 145);
     }
 
-    // rising along U: the normal leans back along U alone
+    // Rising along U: the normal leans back along U alone
     auto u = scn::normal_map_from(ramp(true), clamped, 4.0f);
     CHECK(u.size() == 64);
     CHECK(nx(u[3 * 8 + 3]) < -10 && ny(u[3 * 8 + 3]) == 0);
     auto v = scn::normal_map_from(ramp(false), clamped, 4.0f);
     CHECK(ny(v[3 * 8 + 3]) < -10 && nx(v[3 * 8 + 3]) == 0);
 
-    // wrapped, the ramp's end meets its start: a fall there, a lean the other way
+    // Wrapped: the ramp's end meets its start, giving an opposite lean at the seam
     auto w = scn::normal_map_from(ramp(true), wrapped, 4.0f);
     CHECK(nx(w[size_t{24}]) > 0);
     CHECK(nx(u[size_t{24}]) < 0);
 
-    // halved: sizes, flat stays flat, opposite slopes cancel
-    auto half = scn::normal_map_halved(std::vector<uint32_t>(64, 0xFFFF8080u), 8, 8);
-    CHECK(half.size() == 16 && half[0] == 0xFFFF8080u);
-    auto narrow = scn::normal_map_halved(std::vector<uint32_t>(8, 0xFFFF8080u), 1, 8);
-    CHECK(narrow.size() == 4);
-    std::vector<uint32_t> ridge = {0xFFC08040u, 0xFFC080C0u, 0xFFC08040u, 0xFFC080C0u};
-    auto flat = scn::normal_map_halved(ridge, 2, 2);
-    CHECK(flat.size() == 1 && std::abs(nx(flat[0])) <= 1);
+    // Recessed mortar seam is rougher and less specular than raised stone face
+    auto seam = scn::normal_map_from(stone_with_seam(), wrapped16, 4.0f);
+    CHECK(seam.size() == 256);
+    uint32_t in_seam = seam[8 * 16 + 7];
+    uint32_t on_face = seam[8 * 16 + 0];
+    CHECK(rough(in_seam) > rough(on_face) + 15);
+    CHECK(spec(in_seam) + 15 < spec(on_face));
+
+    // High-frequency grain raises roughness compared with a smooth flat texture of the same mean brightness
+    auto smooth_mid = scn::normal_map_from(std::vector<uint32_t>(256, grey(120)), wrapped16, 4.0f);
+    auto rough_mid = scn::normal_map_from(grainy(), wrapped16, 4.0f);
+    CHECK(rough(rough_mid[8 * 16 + 8]) > rough(smooth_mid[8 * 16 + 8]) + 15);
+
+    // Saturated colour is rougher and less specular than neutral grey of comparable brightness
+    auto sat = scn::normal_map_from(std::vector<uint32_t>(64, rgba(180, 30, 30)), wrapped, 4.0f);
+    CHECK(rough(sat[0]) > rough(flat_grey[0]));
+    CHECK(spec(sat[0]) < spec(flat_grey[0]));
+
+    // Halved: sizes preserved, flat stays identical, opposite slopes cancel AND widen roughness
+    const uint32_t flat_sample = packed_mat(128, 128, 128, 140);
+    auto half = scn::normal_map_halved(std::vector<uint32_t>(64, flat_sample), 8, 8);
+    CHECK(half.size() == 16 && half[0] == flat_sample);
+    auto narrow = scn::normal_map_halved(std::vector<uint32_t>(8, flat_sample), 1, 8);
+    CHECK(narrow.size() == 4 && narrow[0] == flat_sample);
+
+    // Opposing X normals (-0.5 and +0.5) cancel in slope and increase mip roughness via normal variance
+    std::vector<uint32_t> ridge = {
+        packed_mat(64, 128, 128, 140), packed_mat(192, 128, 128, 140),
+        packed_mat(64, 128, 128, 140), packed_mat(192, 128, 128, 140),
+    };
+    auto down = scn::normal_map_halved(ridge, 2, 2);
+    CHECK(down.size() == 1);
+    CHECK(std::abs(nx(down[0])) <= 1 && std::abs(ny(down[0])) <= 1);
+    CHECK(rough(down[0]) > 140);
+    CHECK(spec(down[0]) == 140);
 
     CHECK(scn::normal_map_from(std::vector<uint32_t>(10), wrapped, 4.0f).empty());
     CHECK(scn::normal_map_halved({}, 0, 0).empty());

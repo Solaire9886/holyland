@@ -3,8 +3,10 @@
 // the fragment stage brightens or darkens each pixel's colour by its normal's light over a flat one's, so that a flat
 // texel is as without. The light is the part's own (its directional and point lights) and, where they give little,
 // one at 45 degrees to the surface from above. With the shading's light switched on (dest_offset.y's bit 29), where
-// the game's shading grows across a triangle the light comes from the brighter side instead. The draw's record: dest_offset.x the normal map's place in the table,
-// dest_offset.y the strength in 256ths, its bit 30 to show the light's source instead (green the game's, red the fallback's).
+// the game's shading grows across a triangle the light comes from the brighter side instead.
+// The draw's record: dest_offset.x is the material map's index in the texture table (R=Nx, G=Ny, B=roughness,
+// A=specular); dest_offset.y packs strength in 256ths (bits 0..15), diagnostic view mode 0..4 (bits 26..28: 1 light
+// source, 2 normals, 3 roughness, 4 specular), and shading-derived light enable (bit 29).
 #ifdef PCR_STAGE_VERTEX
 layout(location = 8) flat out vec4 v_light; // (xyz the direction; w the game's lights' share of it)
 
@@ -92,7 +94,8 @@ layout(location = 8) flat in vec4 v_light;
 
 // c, the pixel's colour before the fog; uv in the texture's texels, uv_dx and uv_dy its change a pixel
 uvec3 bumped(uvec3 c, vec2 uv, vec2 dx, vec2 dy) {
-    if ((pc.dest_offset.y & (1 << 30)) != 0) {
+    int show = (pc.dest_offset.y >> 26) & 7;
+    if (show == 1) {
         if (v_light.w < 0.0) { // (blue: the shading's)
             return uvec3(uint((1.0 + v_light.w) * 255.0), 0u, uint(-v_light.w * 255.0));
         }
@@ -101,14 +104,26 @@ uvec3 bumped(uvec3 c, vec2 uv, vec2 dx, vec2 dy) {
     vec2 size = vec2(sampled_size());
     uint at = uint(pc.dest_offset.x);
 #ifdef PCR_MOLTENVK
-    vec3 t = textureGrad(sampler2D(u_table[nonuniformEXT(at)], u_samplers[PCR_SAMPLER_AT]), uv / size, dx / size,
-                         dy / size).rgb;
+    vec4 t = textureGrad(sampler2D(u_table[nonuniformEXT(at)], u_samplers[PCR_SAMPLER_AT]), uv / size, dx / size,
+                         dy / size);
 #else
-    vec3 t = textureGrad(sampler2D(u_table[at], u_samplers[PCR_SAMPLER_AT]), uv / size, dx / size, dy / size).rgb;
+    vec4 t = textureGrad(sampler2D(u_table[at], u_samplers[PCR_SAMPLER_AT]), uv / size, dx / size, dy / size);
 #endif
-    vec3 n = vec3((t.xy * 255.0 - 128.0) / 127.0, t.z);
-    n.xy *= float(pc.dest_offset.y & 0xFFFF) / 256.0; // (the strength: the slopes scaled)
-    float ratio = clamp(dot(normalize(n), v_light.xyz) / v_light.z, 0.45, 1.6);
+    vec2 nxy = (t.xy * 255.0 - 128.0) / 127.0;
+    float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.0));
+    vec3 n = normalize(vec3(nxy * (float(pc.dest_offset.y & 0xFFFF) / 256.0), nz));
+    float roughness = t.b;
+    float specular = t.a;
+    if (show == 2) {
+        return uvec3(clamp(n * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5);
+    }
+    if (show == 3) {
+        return uvec3(uint(clamp(roughness, 0.0, 1.0) * 255.0 + 0.5));
+    }
+    if (show == 4) {
+        return uvec3(uint(clamp(specular, 0.0, 1.0) * 255.0 + 0.5));
+    }
+    float ratio = clamp(dot(n, v_light.xyz) / v_light.z, 0.45, 1.6);
     return min(uvec3(vec3(c) * ratio + 0.5), uvec3(255u));
 }
 #endif

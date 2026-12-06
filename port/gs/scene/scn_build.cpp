@@ -5450,8 +5450,8 @@ private:
             if (b.nb.program == NativeProgram::vu1_000 && m.ztest && !dest && b.texture.src == SRC_SAMPLED &&
                 b.texture.normals) {
                 m.normals = b.texture.normals;
-                // (scn_bump.h: the strength in 256ths, bit 29 the shading's light, bit 30 the light's source shown)
-                push.dest_offset[1] = normals_percent * 256 / 100 | (normals_show_ ? 1 << 30 : 0) |
+                // (scn_bump.h: bits 0-15 strength in 256ths, bits 26-28 diagnostic view 0..4, bit 29 shading light)
+                push.dest_offset[1] = (normals_percent * 256 / 100) | ((normals_show_ & 7) << 26) |
                                       (port_normal_maps_shading() ? 1 << 29 : 0);
                 counts_.bumped_draws++;
             } else {
@@ -5822,8 +5822,8 @@ private:
     HangNotes &notes_;
     Drawer drawer_;
     TextureStore store_;
-    // (KF4_SCN_NORMALS_SHOW=1: the bumped draws show their light's source instead, green the game's, red the fallback's)
-    const bool normals_show_ = getenv("KF4_SCN_NORMALS_SHOW") && atoi(getenv("KF4_SCN_NORMALS_SHOW")) != 0;
+    // (KF4_SCN_NORMALS_SHOW=1..4: 1 light source, 2 normals, 3 roughness, 4 specular)
+    const int normals_show_ = getenv("KF4_SCN_NORMALS_SHOW") ? std::clamp(atoi(getenv("KF4_SCN_NORMALS_SHOW")), 0, 7) : 0;
     Scene scene_;
     // (KF4_SCN_BETWEEN_BOUND) the frame's scene kept for its pictures between's bound
     const bool between_bound_ = getenv("KF4_SCN_BETWEEN_BOUND") && strcmp(getenv("KF4_SCN_BETWEEN_BOUND"), "0") != 0;
