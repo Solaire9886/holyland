@@ -5822,7 +5822,7 @@ private:
     HangNotes &notes_;
     Drawer drawer_;
     TextureStore store_;
-    // (KF4_SCN_NORMALS_SHOW=1..4: 1 light source, 2 normals, 3 roughness, 4 specular)
+    // (KF4_SCN_NORMALS_SHOW=1..5: 1 light source, 2 normals, 3 roughness, 4 specular reflectance, 5 specular light)
     const int normals_show_ = getenv("KF4_SCN_NORMALS_SHOW") ? std::clamp(atoi(getenv("KF4_SCN_NORMALS_SHOW")), 0, 7) : 0;
     Scene scene_;
     // (KF4_SCN_BETWEEN_BOUND) the frame's scene kept for its pictures between's bound

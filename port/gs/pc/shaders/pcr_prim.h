@@ -662,9 +662,9 @@ bool pcr_exact_depth() {
 // the GS's integers (a macro, so that the shaders that use it once are as they were)
 #ifdef SCN_BUMP
 #include "scn_bump.h"
-#define PCR_BUMP(c) c.rgb = bumped(c.rgb, texture_uv(), uv_dx, uv_dy);
+#define PCR_BUMP(c, vc) c.rgb = bumped(c.rgb, vc.rgb, texture_uv(), uv_dx, uv_dy);
 #else
-#define PCR_BUMP(c)
+#define PCR_BUMP(c, vc)
 #endif
 
 #define PCR_TEXTURE_AND_FOG(c, vc) \
@@ -690,7 +690,7 @@ bool pcr_exact_depth() {
             break; \
         } \
     } \
-    PCR_BUMP(c) \
+    PCR_BUMP(c, vc) \
     if ((pc.flags & PCR_F_FGE) != 0u) { \
         /* the GS's fog as paraLLEl-GS has it: F rounded, the colour the fog colour plus (C - FOGCOL) * F / 256 \
            rounded (F 255 leaves a colour as it is). Truncated, every fogged pixel came out a step darker than the \

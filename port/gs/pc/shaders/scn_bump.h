@@ -1,106 +1,150 @@
-// The scene renderer's normal maps (SCN_BUMP: port/gs/scene/normal_map.h), program 0x000's placed draws of the world.
-// The vertex stage gives each triangle the light's direction in its texture's own space (U, V, out of the surface);
-// the fragment stage brightens or darkens each pixel's colour by its normal's light over a flat one's, so that a flat
-// texel is as without. The light is the part's own (its directional and point lights) and, where they give little,
-// one at 45 degrees to the surface from above. With the shading's light switched on (dest_offset.y's bit 29), where
-// the game's shading grows across a triangle the light comes from the brighter side instead.
+// The scene renderer's surface material shader (SCN_BUMP: port/gs/scene/normal_map.h), program 0x000's placed draws of
+// the world. The vertex stage passes smooth per-vertex view-space position, normal, dominant light direction (game
+// directional + point lights + smooth overhead fill), and baked shading luma (multiplied by q for perspective-correct
+// interpolation with gl_Position.w == 1). The fragment stage builds a per-pixel tangent frame from view-space position
+// and UV derivatives, optionally blends a smooth soft-saturated shading gradient toward brighter vertex lighting
+// (bit 29), modulates diffuse by the perturbed normal, and adds gamma-correct GGX specular + grazing Fresnel tinted by
+// the game's vertex lighting before fog.
 // The draw's record: dest_offset.x is the material map's index in the texture table (R=Nx, G=Ny, B=roughness,
-// A=specular); dest_offset.y packs strength in 256ths (bits 0..15), diagnostic view mode 0..4 (bits 26..28: 1 light
-// source, 2 normals, 3 roughness, 4 specular), and shading-derived light enable (bit 29).
+// A=specular); dest_offset.y packs strength in 256ths (bits 0..15), diagnostic view mode 0..5 (bits 26..28: 1 light
+// source, 2 normals, 3 roughness, 4 specular reflectance, 5 specular light), and shading-derived light enable (bit 29).
 #ifdef PCR_STAGE_VERTEX
-layout(location = 8) flat out vec4 v_light; // (xyz the direction; w the game's lights' share of it)
+layout(location = 6) noperspective out vec4 v_bump_pos;   // (xyz: view-space pos * q; w: q)
+layout(location = 7) noperspective out vec4 v_bump_nrm;   // (xyz: view-space normal * q; w: baked shade luma * q)
+layout(location = 8) noperspective out vec4 v_bump_light; // (xyz: view-space light dir * q; w: game light share * q)
 
 float bump_luma(vec3 c) {
     return dot(c, vec3(0.299, 0.587, 0.114));
 }
 
-// tri: the triangle's corners in the mesh; shade: their lit colours' brightness (0 to 255), used when from_shading.
-// All three corners work out the same. w: the game's lights' share of the light, or below 0 the shading's share, negated
-vec4 bump_light(uvec3 tri, uint record, vec3 shade, bool from_shading) {
-    vec3 p0 = vec3(mesh.q[tri.x * 4u].xyz), e1 = vec3(mesh.q[tri.y * 4u].xyz) - p0,
-         e2 = vec3(mesh.q[tri.z * 4u].xyz) - p0;
-    vec2 t0 = vec2(mesh.q[tri.x * 4u + 2u].xy), d1 = (vec2(mesh.q[tri.y * 4u + 2u].xy) - t0) / 4096.0,
-         d2 = (vec2(mesh.q[tri.z * 4u + 2u].xy) - t0) / 4096.0;
-    vec3 sum = vec3(mesh.q[tri.x * 4u + 1u].xyz) + vec3(mesh.q[tri.y * 4u + 1u].xyz) +
-               vec3(mesh.q[tri.z * 4u + 1u].xyz);
-    float det = d1.x * d2.y - d2.x * d1.y;
-    if (abs(det) < 1e-9 || dot(sum, sum) == 0.0) {
-        return vec4(0.0, 0.0, 1.0, 0.0);
-    }
-    vec3 n = normalize(sum);
-    // the directions U and V grow along the surface (their signs kept: a mirrored texture's bumps stay as drawn)
-    vec3 u = (e1 * d2.y - e2 * d1.y) / det, v = (e2 * d1.x - e1 * d2.x) / det;
-    u -= n * dot(n, u);
-    v -= n * dot(n, v);
-    if (dot(u, u) == 0.0 || dot(v, v) == 0.0) {
-        return vec4(0.0, 0.0, 1.0, 0.0);
-    }
-    u = normalize(u);
-    v = normalize(v);
+// Per-vertex view-space frame and smooth light direction. Continuous across shared vertices (no flat-triangle seams).
+void bump_vertex(uint at, uint record, uvec4 rgba, float q, bool moving) {
+    vec3 pos_m = vec3(mesh.q[at * 4u].xyz);
+    vec3 n_raw = vec3(mesh.q[at * 4u + 1u].xyz);
+    float n_len2 = dot(n_raw, n_raw);
+    vec3 n_m = n_len2 > 0.0 ? n_raw * inversesqrt(n_len2) : vec3(0.0, -1.0, 0.0);
+
     mat4 dirs = draws[record].light_dir, cols = draws[record].light_col;
-    vec3 light = vec3(0.0);
+    vec3 light_m = vec3(0.0);
     float game = 0.0;
     for (int k = 0; k < 3; k++) {
         vec3 to = vec3(dirs[0][k], dirs[1][k], dirs[2][k]);
-        float w = bump_luma(cols[k].rgb) * max(dot(n, to), 0.0);
-        if (w > 0.0) {
-            light += normalize(to) * w;
-            game += w;
+        float tlen2 = dot(to, to);
+        if (tlen2 > 1e-12) {
+            vec3 dir = to * inversesqrt(tlen2);
+            float w = bump_luma(cols[k].rgb) * max(dot(n_m, dir), 0.0);
+            if (w > 0.0) {
+                light_m += dir * w;
+                game += w;
+            }
         }
     }
-    vec3 middle = p0 + (e1 + e2) / 3.0;
     for (int l = 0; l < draws[record].info.x && l < 4; l++) {
-        vec4 at = draws[record].point_pos[l];
-        vec3 to = at.xyz - middle;
+        vec4 ppos = draws[record].point_pos[l];
+        vec3 to = ppos.xyz - pos_m;
         float p = dot(to, to);
-        float w = bump_luma(draws[record].point_col[l].rgb) / 128.0 * max(1.0 - p * at.w, 0.0);
-        if (w > 0.0 && p > 0.0 && dot(n, to) > 0.0) {
-            light += to * (w / sqrt(p));
+        float w = bump_luma(draws[record].point_col[l].rgb) / 128.0 * max(1.0 - p * ppos.w, 0.0);
+        if (w > 0.0 && p > 1e-6 && dot(n_m, to) > 0.0) {
+            light_m += to * (w * inversesqrt(p));
             game += w;
         }
     }
-    // up in the world (the game's Y is down) and to one side, in the part's space
-    mat3 model = mat3(draws[record].model);
-    vec3 up = transpose(model) * vec3(0.4, -0.85, 0.35);
-    up -= n * dot(n, up);
-    vec3 fallback = dot(up, up) > 1e-6 ? normalize(n + normalize(up)) : normalize(n + u);
-    float other = max(0.25 - game, 0.0);
-    light += fallback * other;
+
+    // Smooth overhead fill (game Y is down) in model space, biased toward n_m so it stays gently above the horizon
+    mat3 model3 = mat3(draws[record].model);
+    vec3 up_m = transpose(model3) * vec3(0.32, -0.88, 0.34);
+    up_m -= n_m * dot(n_m, up_m);
+    float up_len2 = dot(up_m, up_m);
+    vec3 fallback_m = up_len2 > 1e-6 ? normalize(n_m * 1.15 + up_m * inversesqrt(up_len2) * 0.85) : n_m;
+    float other = max(0.30 - game, 0.0);
+    light_m += fallback_m * other;
     float share = game / max(game + other, 1e-6);
-    vec3 face = cross(e1, e2);
-    float area = dot(face, face);
-    if (from_shading && area > 0.0) {
-        // the way the brightness grows across the triangle, and how much it does over its size for how bright it is
-        vec3 grows = (cross(e2, face) * (shade.y - shade.x) + cross(face, e1) * (shade.z - shade.x)) / area;
-        grows -= n * dot(n, grows);
-        float steep = length(grows);
-        float change = steep * sqrt(sqrt(area)) / (dot(shade, vec3(1.0 / 3.0)) + 8.0);
-        float amount = clamp(change * 4.0, 0.0, 1.0);
-        if (steep > 0.0 && amount > 0.0) {
-            vec3 toward = normalize(n + 1.5 * grows / steep);
-            light = mix(normalize(light + n * 1e-4), toward, amount);
-            share = -amount;
-        }
+    float l_len2 = dot(light_m, light_m);
+    light_m = l_len2 > 1e-12 ? light_m * inversesqrt(l_len2) : n_m;
+
+    // Transform into view space (camera at origin, looking along +Z)
+    mat4 mv = draws[record].view * draws[record].model;
+    mat3 mv3 = mat3(mv);
+    vec3 pos_v = (mv * vec4(pos_m, 1.0)).xyz;
+    vec3 n_v = mv3 * n_m;
+    vec3 l_v = mv3 * light_m;
+    if (moving) {
+        // Apply the interpolated picture-between camera motion (vu1_000_maths.h's picture_move)
+        pos_v += vec3(dot(pic.move[0].xyz, pos_v) + pic.move[0].w, dot(pic.move[1].xyz, pos_v) + pic.move[1].w,
+                      dot(pic.move[2].xyz, pos_v) + pic.move[2].w);
+        n_v += vec3(dot(pic.move[0].xyz, n_v), dot(pic.move[1].xyz, n_v), dot(pic.move[2].xyz, n_v));
+        l_v += vec3(dot(pic.move[0].xyz, l_v), dot(pic.move[1].xyz, l_v), dot(pic.move[2].xyz, l_v));
     }
-    vec3 l = vec3(dot(light, u), dot(light, v), dot(light, n));
-    float length_l = length(l);
-    l = length_l > 0.0 ? l / length_l : vec3(0.0, 0.0, 1.0);
-    // (not lower over the surface than this: the ratio to a flat texel's light would run away)
-    l.z = max(l.z, 0.45);
-    return vec4(normalize(l), share);
+    float nv_len2 = dot(n_v, n_v);
+    n_v = nv_len2 > 1e-12 ? n_v * inversesqrt(nv_len2) : vec3(0.0, 0.0, -1.0);
+    float lv_len2 = dot(l_v, l_v);
+    l_v = lv_len2 > 1e-12 ? l_v * inversesqrt(lv_len2) : n_v;
+
+    float shade = bump_luma(vec3(rgba.rgb)) / 255.0;
+    v_bump_pos = vec4(pos_v * q, q);
+    v_bump_nrm = vec4(n_v * q, shade * q);
+    v_bump_light = vec4(l_v * q, share * q);
 }
 #else
-layout(location = 8) flat in vec4 v_light;
+layout(location = 6) noperspective in vec4 v_bump_pos;
+layout(location = 7) noperspective in vec4 v_bump_nrm;
+layout(location = 8) noperspective in vec4 v_bump_light;
 
-// c, the pixel's colour before the fog; uv in the texture's texels, uv_dx and uv_dy its change a pixel
-uvec3 bumped(uvec3 c, vec2 uv, vec2 dx, vec2 dy) {
+// c: modulated diffuse colour before fog; vc: vertex lighting colour (128 = 1.0x); uv/dx/dy in texels
+uvec3 bumped(uvec3 c, uvec3 vc, vec2 uv, vec2 dx, vec2 dy) {
+    float inv_q = 1.0 / max(abs(v_bump_pos.w), 1e-12);
+    vec3 P = v_bump_pos.xyz * inv_q;
+    vec3 N = v_bump_nrm.xyz * inv_q;
+    float n_len2 = dot(N, N);
+    N = n_len2 > 1e-12 ? N * inversesqrt(n_len2) : vec3(0.0, 0.0, -1.0);
+    float shade = v_bump_nrm.w * inv_q;
+    vec3 L = v_bump_light.xyz * inv_q;
+    float l_len2 = dot(L, L);
+    L = l_len2 > 1e-12 ? L * inversesqrt(l_len2) : N;
+    float game_share = clamp(v_bump_light.w * inv_q, 0.0, 1.0);
+
+    vec3 V = normalize(-P);
+    vec3 dp1 = dFdx(P);
+    vec3 dp2 = dFdy(P);
+
+    // Optional smooth shading-gradient light (bit 29): soft-saturated tangent gradient toward brighter baked light
+    // (no unit normalization near zero gradient, avoiding 180-degree flips across torch-lit crests)
+    float shade_share = 0.0;
+    if ((pc.dest_offset.y & (1 << 29)) != 0) {
+        float ds1 = dFdx(shade);
+        float ds2 = dFdy(shade);
+        vec3 e1 = dp1 - N * dot(N, dp1);
+        vec3 e2 = dp2 - N * dot(N, dp2);
+        float a11 = dot(e1, e1), a22 = dot(e2, e2), a12 = dot(e1, e2);
+        float gdet = a11 * a22 - a12 * a12;
+        if (gdet > 1e-12) {
+            vec3 grad = ((a22 * ds1 - a12 * ds2) * e1 + (a11 * ds2 - a12 * ds1) * e2) / gdet;
+            vec3 rel = grad * (500.0 / (shade + 0.08));
+            float rlen = length(rel);
+            vec3 tilt = rel / (1.0 + rlen / 1.15);
+            shade_share = clamp(rlen / (1.0 + rlen), 0.0, 1.0);
+            vec3 L_shade = normalize(N + tilt);
+            L = normalize(mix(L, L_shade, shade_share * (1.0 - 0.5 * game_share)));
+        }
+    }
+    // Keep L comfortably above the surface plane so diffuse ratio stays bounded
+    float nl_base = dot(N, L);
+    if (nl_base < 0.42) {
+        vec3 lt = L - N * nl_base;
+        float lt2 = dot(lt, lt);
+        L = lt2 > 1e-12 ? normalize(N * 0.42 + lt * (sqrt(1.0 - 0.42 * 0.42) * inversesqrt(lt2))) : N;
+    }
+
     int show = (pc.dest_offset.y >> 26) & 7;
     if (show == 1) {
-        if (v_light.w < 0.0) { // (blue: the shading's)
-            return uvec3(uint((1.0 + v_light.w) * 255.0), 0u, uint(-v_light.w * 255.0));
+        if (shade_share > 0.05) {
+            float b = shade_share * (1.0 - 0.5 * game_share);
+            return uvec3(uint((1.0 - game_share) * (1.0 - b) * 255.0), uint(game_share * (1.0 - b) * 255.0),
+                         uint(b * 255.0));
         }
-        return uvec3(uint((1.0 - v_light.w) * 255.0), uint(v_light.w * 255.0), 0u);
+        return uvec3(uint((1.0 - game_share) * 255.0), uint(game_share * 255.0), 0u);
     }
+
     vec2 size = vec2(sampled_size());
     uint at = uint(pc.dest_offset.x);
 #ifdef PCR_MOLTENVK
@@ -111,11 +155,13 @@ uvec3 bumped(uvec3 c, vec2 uv, vec2 dx, vec2 dy) {
 #endif
     vec2 nxy = (t.xy * 255.0 - 128.0) / 127.0;
     float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.0));
-    vec3 n = normalize(vec3(nxy * (float(pc.dest_offset.y & 0xFFFF) / 256.0), nz));
+    float strength = float(pc.dest_offset.y & 0xFFFF) / 256.0;
+    vec3 n_ts = normalize(vec3(nxy * strength, nz));
     float roughness = t.b;
     float specular = t.a;
+
     if (show == 2) {
-        return uvec3(clamp(n * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5);
+        return uvec3(clamp(n_ts * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5);
     }
     if (show == 3) {
         return uvec3(uint(clamp(roughness, 0.0, 1.0) * 255.0 + 0.5));
@@ -123,7 +169,69 @@ uvec3 bumped(uvec3 c, vec2 uv, vec2 dx, vec2 dy) {
     if (show == 4) {
         return uvec3(uint(clamp(specular, 0.0, 1.0) * 255.0 + 0.5));
     }
-    float ratio = clamp(dot(n, v_light.xyz) / v_light.z, 0.45, 1.6);
-    return min(uvec3(vec3(c) * ratio + 0.5), uvec3(255u));
+
+    // Per-pixel tangent basis (T along +U, B along +V) in view space: handles any handedness and mirrored UVs
+    vec2 duv1 = dx / size;
+    vec2 duv2 = dy / size;
+    float det = duv1.x * duv2.y - duv2.x * duv1.y;
+    vec3 Nw = N;
+    if (abs(det) > 1e-12) {
+        vec3 T = (dp1 * duv2.y - dp2 * duv1.y) / det;
+        vec3 B = (dp2 * duv1.x - dp1 * duv2.x) / det;
+        T -= N * dot(N, T);
+        B -= N * dot(N, B);
+        float t2 = dot(T, T), b2 = dot(B, B);
+        if (t2 > 1e-12 && b2 > 1e-12) {
+            T *= inversesqrt(t2);
+            B *= inversesqrt(b2);
+            Nw = normalize(T * n_ts.x + B * n_ts.y + N * n_ts.z);
+        }
+    }
+
+    // 1. Diffuse normal modulation relative to flat smooth normal N
+    float ndl_flat = max(dot(N, L), 0.38);
+    float ndl_bump = max(dot(Nw, L), 0.0);
+    float diff_ratio = clamp(ndl_bump / ndl_flat, 0.52, 1.42);
+    vec3 diff_srgb = clamp(vec3(c) * diff_ratio / 255.0, 0.0, 1.0);
+
+    // 2. GGX microfacet specular + Schlick Fresnel (dielectric F0 = 0.08 * specular; 0.5 -> 0.04)
+    float ndv = max(dot(Nw, V), 0.02);
+    float ndl = ndl_bump;
+    vec3 H = normalize(L + V);
+    float ndh = max(dot(Nw, H), 0.0);
+    float vdh = max(dot(V, H), 0.0);
+
+    float a = max(roughness * roughness, 0.04);
+    float a2 = a * a;
+    float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    float D = a2 / (3.14159265 * denom * denom);
+    float k = (roughness + 1.0);
+    k = (k * k) * 0.125;
+    float gv = ndv / (ndv * (1.0 - k) + k);
+    float gl = ndl / (ndl * (1.0 - k) + k);
+    float vis = (gv * gl) / max(4.0 * ndl * ndv, 0.001);
+
+    float f0 = 0.08 * specular;
+    float F = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+    float direct_spec = D * vis * F * ndl;
+
+    // 3. Roughness-attenuated grazing Fresnel sheen (subtle rim on damp/worn stone and bevels)
+    float smooth_fac = (1.0 - roughness) * (1.0 - roughness);
+    float f_grazing = f0 + (max(1.0 - roughness, f0) - f0) * pow(1.0 - ndv, 4.0);
+    float rim_spec = f_grazing * smooth_fac * specular * 0.35;
+
+    // Tint specular by the game's vertex light (128 = 1.0x) in linear space so shadows stay dark and torches reflect warm
+    vec3 lit_srgb = clamp(vec3(vc) / 128.0, 0.0, 1.6);
+    vec3 lit_lin = lit_srgb * lit_srgb;
+    vec3 spec_lin = lit_lin * (direct_spec * 2.4 + rim_spec);
+    // Soft shoulder so bright torches don't clip specular highlights harshly
+    spec_lin = spec_lin / (1.0 + spec_lin * 0.6);
+
+    if (show == 5) {
+        return min(uvec3(sqrt(clamp(spec_lin, 0.0, 1.0)) * 255.0 + 0.5), uvec3(255u));
+    }
+
+    vec3 out_srgb = sqrt(clamp(diff_srgb * diff_srgb + spec_lin, 0.0, 1.0));
+    return min(uvec3(out_srgb * 255.0 + 0.5), uvec3(255u));
 }
 #endif
