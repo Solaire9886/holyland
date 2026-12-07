@@ -292,8 +292,9 @@ private:
     std::array<Vulkan::Program *, size_t(Program::count)> plain_{}, early_{}, first_id_{}, first_{};
     // (the same reading the draw's fields from the scene's records: PCR_RECORDS)
     std::array<Vulkan::Program *, size_t(Program::count)> plain_rec_{}, early_rec_{}, first_id_rec_{}, first_rec_{};
-    // (KF4_SCN_NORMALS: program 0x000's records programs with normal maps; null without)
+    // (KF4_SCN_NORMALS: program 0x000 and 0x280 records programs with material maps; null without)
     Vulkan::Program *bump_plain_ = nullptr, *bump_early_ = nullptr;
+    Vulkan::Program *bump_plain_280_ = nullptr, *bump_early_280_ = nullptr, *bump_fused_280_ = nullptr;
     // The Program a records program (plain or tested early) draws; count: none of them
     size_t records_program(const Vulkan::Program *program) const;
     bool records_on_ = !getenv("KF4_SCN_RECORDS") || atoi(getenv("KF4_SCN_RECORDS")) != 0;

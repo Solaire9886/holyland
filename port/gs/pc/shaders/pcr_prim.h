@@ -662,7 +662,7 @@ bool pcr_exact_depth() {
 // the GS's integers (a macro, so that the shaders that use it once are as they were)
 #ifdef SCN_BUMP
 #include "scn_bump.h"
-#define PCR_BUMP(c, vc) c.rgb = bumped(c.rgb, vc.rgb, texture_uv(), uv_dx, uv_dy);
+#define PCR_BUMP(c, vc) if ((pc.dest_offset.y & 0xFFFF) != 0) { c.rgb = bumped(c.rgb, vc.rgb, texture_uv(), uv_dx, uv_dy); }
 #else
 #define PCR_BUMP(c, vc)
 #endif
@@ -779,6 +779,11 @@ void main() {
     // the first's colour in the GS's integers; where its alpha test fails (AFAIL KEEP), the first's as it is. Z is the
     // first's: the sphere's test (GEQUAL or ALWAYS, the same Z) passes wherever the first's did.
     uvec4 cd = uvec4(c.rgb, (pc.flags & PCR_F_FBA) != 0u ? c.a | 0x80u : c.a);
+#ifdef SCN_BUMP
+    bool bump_diag = ((pc.dest_offset.y >> 26) & 7) != 0;
+#else
+    const bool bump_diag = false;
+#endif
     pcr_record_at = pc.merged;
     pcr_stq = v_sphere.xyz;
     if (wants_uv_change()) {
@@ -792,7 +797,7 @@ void main() {
     uint spass = (pc.flags >> PCR_F_PASS_SHIFT) & 3u;
     uvec3 rgb;
     uint a;
-    if (spass != 0u && alpha_passes(c.a) != (spass == 1u)) {
+    if (bump_diag || (spass != 0u && alpha_passes(c.a) != (spass == 1u))) {
         rgb = cd.rgb;
         a = cd.a;
     } else {

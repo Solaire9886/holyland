@@ -46,6 +46,11 @@ layout(set = 0, binding = 7, std430) readonly buffer Draws {
 };
 #include "vu1_280_maths.h"
 
+#ifdef SCN_BUMP
+#define SCN_BUMP_280
+#include "scn_bump.h"
+#endif
+
 #ifdef SCN_PLACED
 // (the scene renderer's: each vertex worked out once a draw, scn_place_280.comp; the instance its job's number)
 #include "scn_placed.h"
@@ -145,9 +150,17 @@ void main() {
             v_stq = c.st.xyz * qn;
             v_color = vec4(rgba) * qn;
             v_color_q = qn;
+#ifdef SCN_BUMP
+            bump_vertex_280(slot, record, rgba, qn, true);
+#endif
         } else {
             v_stq = c.st.xyz;
             v_color = vec4(rgba);
+#ifdef SCN_BUMP
+            v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
+            v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
+            v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
+#endif
         }
         vec4 fog = draws[record].fog;
         v_fog = fog.z + fog.w * qn;
@@ -184,6 +197,15 @@ void main() {
     v_stq = stq;
     v_fog = c.st.w;
     v_rect = uvec2(PCR_NO_RECT);
+#ifdef SCN_BUMP
+    if (!sphere) {
+        bump_vertex_280(slot, record, rgba, c.q * f, moving);
+    } else {
+        v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
+        v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
+        v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
+    }
+#endif
 }
 #else
 void main() {
@@ -263,8 +285,12 @@ void main() {
             vec4 st = qf(slot, 2u);
             v_stq = st.xyz * qn;
             // (the colour times Q, as in 3D: pcr_nd000.vert's draw_whole)
-            v_color = vec4(lit_colour(gouraud ? slot : kick)) * qn;
+            uvec4 w_rgba = lit_colour(gouraud ? slot : kick);
+            v_color = vec4(w_rgba) * qn;
             v_color_q = qn;
+#ifdef SCN_BUMP
+            bump_vertex_280(slot, instance & 0x0FFFFFFFu, w_rgba, qn, true);
+#endif
         } else {
             // (as below: the sphere's ST from the normal, Q 1)
             vec4 acc = vu_transform3(d.sphere[s], qf(slot, 1u).xyz);
@@ -272,6 +298,11 @@ void main() {
             uint one = slot - 2u * uint(X.x) + 2u;
             float a1 = min(vu_add(vu_mul(qf(one, 3u).w, d.scale.w), d.bias.w), 255.0);
             v_color = vec4(255.0, 255.0, 255.0, float(uint(ftoi(a1)) & 0xFFu));
+#ifdef SCN_BUMP
+            v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
+            v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
+            v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
+#endif
         }
         v_fog = d.fog.z + d.fog.w * qn; // (the fragment stage clamps it to 0..255)
         return;
@@ -330,5 +361,14 @@ void main() {
     v_stq = stq;
     v_fog = float((w16 >> 4) & 0xFFu);
     v_rect = uvec2(PCR_NO_RECT);
+#ifdef SCN_BUMP
+    if (!sphere) {
+        bump_vertex_280(slot, instance & 0x0FFFFFFFu, rgba, q * f, (d.info.y & ND_C_MOVING) != 0);
+    } else {
+        v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
+        v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
+        v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
+    }
+#endif
 }
 #endif

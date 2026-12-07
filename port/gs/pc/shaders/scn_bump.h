@@ -1,10 +1,11 @@
-// The scene renderer's surface material shader (SCN_BUMP: port/gs/scene/normal_map.h), program 0x000's placed draws of
-// the world. The vertex stage passes smooth per-vertex view-space position, normal, dominant light direction (game
-// directional + point lights + smooth overhead fill), and baked shading luma (multiplied by q for perspective-correct
-// interpolation with gl_Position.w == 1). The fragment stage builds a per-pixel tangent frame from view-space position
-// and UV derivatives, optionally blends a smooth soft-saturated shading gradient toward brighter vertex lighting
-// (bit 29), modulates diffuse by the perturbed normal, and adds gamma-correct GGX specular + grazing Fresnel tinted by
-// the game's vertex lighting before fog.
+// The scene renderer's surface material shader (SCN_BUMP: port/gs/scene/normal_map.h), for program 0x000 (world,
+// rigid map objects, items) and program 0x280 (skinned entities, jointed props, gold, held arm/weapon).
+// The vertex stage passes smooth per-vertex view-space position, normal, dominant light direction (game directional +
+// point lights + smooth overhead fill), and baked shading luma (multiplied by q for perspective-correct interpolation
+// with gl_Position.w == 1). The fragment stage builds a per-pixel tangent frame from view-space position and UV
+// derivatives, optionally blends a smooth soft-saturated shading gradient toward brighter vertex lighting (bit 29),
+// modulates diffuse by the perturbed normal, and adds gamma-correct GGX specular + grazing Fresnel tinted by the
+// game's vertex lighting before fog.
 // The draw's record: dest_offset.x is the material map's index in the texture table (R=Nx, G=Ny, B=roughness,
 // A=specular); dest_offset.y packs strength in 256ths (bits 0..15), diagnostic view mode 0..5 (bits 26..28: 1 light
 // source, 2 normals, 3 roughness, 4 specular reflectance, 5 specular light), and shading-derived light enable (bit 29).
@@ -17,7 +18,98 @@ float bump_luma(vec3 c) {
     return dot(c, vec3(0.299, 0.587, 0.114));
 }
 
-// Per-vertex view-space frame and smooth light direction. Continuous across shared vertices (no flat-triangle seams).
+#ifdef SCN_BUMP_280
+vec3 bump_unproj_280(vec4 c, float cx, float cy, float inv_sx, float inv_sy) {
+    return vec3((c.x - cx * c.w) * inv_sx, (c.y - cy * c.w) * inv_sy, c.w);
+}
+
+// Program 0x280 (skinned models: entities, jointed props, gold, held arm/weapon) view-space frame & light direction.
+// Recovers view * model directly from vertex[s] and screen (zero extra fields in Vu1Record280).
+void bump_vertex_280(uint slot, uint record, uvec4 rgba, float q, bool moving) {
+    int s = vertex_set(slot);
+    vec3 pos_m = qf(slot, 0u).xyz;
+    vec3 n_raw = qf(slot, 1u).xyz;
+    float n_len2 = dot(n_raw, n_raw);
+    vec3 n_m = n_len2 > 0.0 ? n_raw * inversesqrt(n_len2) : vec3(0.0, -1.0, 0.0);
+
+    mat4 dirs = draws[record].light_dir[s], cols = draws[record].light_col;
+    vec3 light_m = vec3(0.0);
+    float game = 0.0;
+    for (int k = 0; k < 3; k++) {
+        vec3 to = vec3(dirs[0][k], dirs[1][k], dirs[2][k]);
+        float tlen2 = dot(to, to);
+        if (tlen2 > 1e-12) {
+            vec3 dir = to * inversesqrt(tlen2);
+            float w = bump_luma(cols[k].rgb) * max(dot(n_m, dir), 0.0);
+            if (w > 0.0) {
+                light_m += dir * w;
+                game += w;
+            }
+        }
+    }
+    int ps = mesh.q[slot * 4u + 4u].y != 0 ? 4 : 0;
+    for (int l = 0; l < draws[record].info.x && l < 4; l++) {
+        vec4 ppos = draws[record].point_pos[ps + l];
+        vec3 to = ppos.xyz - pos_m;
+        float p = dot(to, to);
+        float w = bump_luma(draws[record].point_col[l].rgb) / 128.0 * max(1.0 - p * ppos.w, 0.0);
+        if (w > 0.0 && p > 1e-6 && dot(n_m, to) > 0.0) {
+            light_m += to * (w * inversesqrt(p));
+            game += w;
+        }
+    }
+
+    mat4 vm = draws[record].vertex[s];
+    mat4 scr = draws[record].screen;
+    float inv_sx = abs(scr[0].x) > 1e-6 ? 1.0 / scr[0].x : 1.0;
+    float inv_sy = abs(scr[1].y) > 1e-6 ? 1.0 / scr[1].y : 1.0;
+    float cx = scr[2].x, cy = scr[2].y;
+    mat3 mv3 = mat3(bump_unproj_280(vm[0], cx, cy, inv_sx, inv_sy),
+                    bump_unproj_280(vm[1], cx, cy, inv_sx, inv_sy),
+                    bump_unproj_280(vm[2], cx, cy, inv_sx, inv_sy));
+    vec3 mv_t = bump_unproj_280(vm[3], cx, cy, inv_sx, inv_sy);
+
+    vec3 pos_v = mv3 * pos_m + mv_t;
+    vec3 n_v = mv3 * n_m;
+    float nv_len2 = dot(n_v, n_v);
+    n_v = nv_len2 > 1e-12 ? n_v * inversesqrt(nv_len2) : vec3(0.0, 0.0, -1.0);
+
+    vec3 l_v = mv3 * light_m;
+    // Gentle view-space overhead fill when game lights are weak
+    vec3 up_v = vec3(0.32, -0.88, 0.34);
+    up_v -= n_v * dot(n_v, up_v);
+    float up_len2 = dot(up_v, up_v);
+    vec3 fallback_v = up_len2 > 1e-6 ? normalize(n_v * 1.15 + up_v * inversesqrt(up_len2) * 0.85) : n_v;
+    float other = max(0.30 - game, 0.0);
+    l_v += fallback_v * other;
+    float share = game / max(game + other, 1e-6);
+
+    if (moving) {
+        int flags = draws[record].info.y;
+        vec3 dm = vec3(dot(pic.move[0].xyz, pos_v) + pic.move[0].w, dot(pic.move[1].xyz, pos_v) + pic.move[1].w,
+                       dot(pic.move[2].xyz, pos_v) + pic.move[2].w);
+        if ((flags & ND_C_MODEL) != 0) {
+            vec3 e = between_move(draws[record].bt[s], qf(slot, 0u), pic.zt.w);
+            dm = (flags & ND_C_EYE) != 0 ? e : dm + vec3(dot(pic.mid[0].xyz, e), dot(pic.mid[1].xyz, e), dot(pic.mid[2].xyz, e));
+        }
+        pos_v += dm;
+        if ((flags & ND_C_EYE) == 0) {
+            n_v += vec3(dot(pic.move[0].xyz, n_v), dot(pic.move[1].xyz, n_v), dot(pic.move[2].xyz, n_v));
+            l_v += vec3(dot(pic.move[0].xyz, l_v), dot(pic.move[1].xyz, l_v), dot(pic.move[2].xyz, l_v));
+        }
+    }
+    nv_len2 = dot(n_v, n_v);
+    n_v = nv_len2 > 1e-12 ? n_v * inversesqrt(nv_len2) : vec3(0.0, 0.0, -1.0);
+    float lv_len2 = dot(l_v, l_v);
+    l_v = lv_len2 > 1e-12 ? l_v * inversesqrt(lv_len2) : n_v;
+
+    float shade = bump_luma(vec3(rgba.rgb)) / 255.0;
+    v_bump_pos = vec4(pos_v * q, q);
+    v_bump_nrm = vec4(n_v * q, shade * q);
+    v_bump_light = vec4(l_v * q, share * q);
+}
+#else
+// Program 0x000 (world, rigid map objects, items) per-vertex view-space frame and smooth light direction.
 void bump_vertex(uint at, uint record, uvec4 rgba, float q, bool moving) {
     vec3 pos_m = vec3(mesh.q[at * 4u].xyz);
     vec3 n_raw = vec3(mesh.q[at * 4u + 1u].xyz);
@@ -69,11 +161,23 @@ void bump_vertex(uint at, uint record, uvec4 rgba, float q, bool moving) {
     vec3 n_v = mv3 * n_m;
     vec3 l_v = mv3 * light_m;
     if (moving) {
-        // Apply the interpolated picture-between camera motion (vu1_000_maths.h's picture_move)
-        pos_v += vec3(dot(pic.move[0].xyz, pos_v) + pic.move[0].w, dot(pic.move[1].xyz, pos_v) + pic.move[1].w,
-                      dot(pic.move[2].xyz, pos_v) + pic.move[2].w);
-        n_v += vec3(dot(pic.move[0].xyz, n_v), dot(pic.move[1].xyz, n_v), dot(pic.move[2].xyz, n_v));
-        l_v += vec3(dot(pic.move[0].xyz, l_v), dot(pic.move[1].xyz, l_v), dot(pic.move[2].xyz, l_v));
+        // Apply the interpolated picture-between camera and object/model motion (vu1_000_maths.h's picture_move)
+        int flags = draws[record].info.w;
+        vec3 dm = vec3(dot(pic.move[0].xyz, pos_v) + pic.move[0].w, dot(pic.move[1].xyz, pos_v) + pic.move[1].w,
+                       dot(pic.move[2].xyz, pos_v) + pic.move[2].w);
+        if ((flags & ND_C_OBJ) != 0) {
+            vec3 e = -draws[record].obj.xyz + draws[record].obj.xyz * pic.zt.z;
+            dm += vec3(dot(pic.mid[0].xyz, e), dot(pic.mid[1].xyz, e), dot(pic.mid[2].xyz, e));
+        }
+        if ((flags & ND_C_MODEL) != 0) {
+            vec3 e = between_move(draws[record].bt, vec4(mesh.q[at * 4u]), pic.zt.w);
+            dm = (flags & ND_C_EYE) != 0 ? e : dm + vec3(dot(pic.mid[0].xyz, e), dot(pic.mid[1].xyz, e), dot(pic.mid[2].xyz, e));
+        }
+        pos_v += dm;
+        if ((flags & ND_C_EYE) == 0) {
+            n_v += vec3(dot(pic.move[0].xyz, n_v), dot(pic.move[1].xyz, n_v), dot(pic.move[2].xyz, n_v));
+            l_v += vec3(dot(pic.move[0].xyz, l_v), dot(pic.move[1].xyz, l_v), dot(pic.move[2].xyz, l_v));
+        }
     }
     float nv_len2 = dot(n_v, n_v);
     n_v = nv_len2 > 1e-12 ? n_v * inversesqrt(nv_len2) : vec3(0.0, 0.0, -1.0);
@@ -85,6 +189,7 @@ void bump_vertex(uint at, uint record, uvec4 rgba, float q, bool moving) {
     v_bump_nrm = vec4(n_v * q, shade * q);
     v_bump_light = vec4(l_v * q, share * q);
 }
+#endif
 #else
 layout(location = 6) noperspective in vec4 v_bump_pos;
 layout(location = 7) noperspective in vec4 v_bump_nrm;

@@ -70,11 +70,17 @@ SCENE_AGAIN = [
     # (developers' bound, KF4_SCN_ND_EMPTY: the native draws of 0x000 and 0x280 with no maths)
     (os.path.join(PC_SHADERS, name), "scn_" + name.replace(".", "_") + "_empty",
      ["-DPCR_RECORDS", "-DPCR_DRAWS_APART", "-DSCN_ND_EMPTY"]) for name in ["pcr_nd000.vert", "pcr_nd280.vert"]]
-# (normal maps, scn_bump.h: the world's placed draws and the fragment shaders they are drawn with)
-SCENE_AGAIN += [(os.path.join(PC_SHADERS, name), "scn_" + name.replace(".", "_") + "_bump",
+# (normal/material maps, scn_bump.h: program 0x000 and 0x280 placed draws, fused 0x280, and their fragment shaders)
+SCENE_AGAIN += [(os.path.join(PC_SHADERS, name), "scn_" + name.replace(".", "_") + suffix,
                  ["-DPCR_RECORDS", "-DPCR_DRAWS_APART", "-DSCN_BUMP"] + more)
-                for name, more in [("pcr_nd000.vert", ["-DSCN_PLACED"]), ("pcr_prim.frag", []),
-                                   ("pcr_prim_early.frag", [])]]
+                for name, suffix, more in [
+                    ("pcr_nd000.vert", "_bump", ["-DSCN_PLACED"]),
+                    ("pcr_nd280.vert", "_bump", ["-DSCN_PLACED"]),
+                    ("pcr_nd280.vert", "_fuse_bump", ["-DSCN_FUSE_280"]),
+                    ("pcr_prim.frag", "_bump", []),
+                    ("pcr_prim_early.frag", "_bump", []),
+                    ("pcr_prim_early.frag", "_fuse_bump", ["-DSCN_FUSE_280"]),
+                ]]
 # (the scene renderer's exact Z, pcr_common.h's: each of those but the bound again with PCR_EXACT_Z, as <symbol>_xz; the
 # placed native draws work out their triangles' planes in the vertex stage, pcr_nd000.vert's scn_corner)
 SCENE_AGAIN += [(path, symbol + "_xz", defines + ["-DPCR_EXACT_Z"]) for path, symbol, defines in SCENE_AGAIN

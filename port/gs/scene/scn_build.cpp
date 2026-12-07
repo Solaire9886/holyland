@@ -5444,13 +5444,20 @@ private:
         // the textures
         material_textures(b.texture, m);
         m.dest = dest;
-        // (KF4_SCN_NORMALS: the world's draws with a normal map for their texture)
+        // (KF4_SCN_NORMALS: world, props, items, entities, and held arm/weapon with a material map for their texture)
         const int normals_percent = port_normal_maps();
-        if (normals_percent > 0 && b.native && b.nb.kind == RD_KIND_MAP_RECORD) {
-            if (b.nb.program == NativeProgram::vu1_000 && m.ztest && !dest && b.texture.src == SRC_SAMPLED &&
-                b.texture.normals) {
+        const bool bump_kind = b.native && (b.nb.kind == RD_KIND_MAP_RECORD || b.nb.kind == RD_KIND_MAP_OBJECT ||
+                                            b.nb.kind == RD_KIND_ITEM || b.nb.kind == RD_KIND_PICKED ||
+                                            b.nb.kind == RD_KIND_GOLD || b.nb.kind == RD_KIND_ENTITY ||
+                                            b.nb.kind == RD_KIND_ARM);
+        if (normals_percent > 0 && bump_kind) {
+            const bool bump_prog =
+                b.nb.program == NativeProgram::vu1_000 ||
+                (b.nb.program == NativeProgram::vu1_280 && ((b.nb.instance >> 29) & 1u) == 0u);
+            const bool additive = m.blend.enable && m.blend.dst == VK_BLEND_FACTOR_ONE;
+            if (bump_prog && !additive && m.ztest && !dest && b.texture.src == SRC_SAMPLED && b.texture.normals) {
                 m.normals = b.texture.normals;
-                // (scn_bump.h: bits 0-15 strength in 256ths, bits 26-28 diagnostic view 0..4, bit 29 shading light)
+                // (scn_bump.h: bits 0-15 strength in 256ths, bits 26-28 diagnostic view 0..5, bit 29 shading light)
                 push.dest_offset[1] = (normals_percent * 256 / 100) | ((normals_show_ & 7) << 26) |
                                       (port_normal_maps_shading() ? 1 << 29 : 0);
                 counts_.bumped_draws++;

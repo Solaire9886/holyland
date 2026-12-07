@@ -246,11 +246,18 @@ void Drawer::make_programs() {
     // (slice 3d: program 0x280's two passes as one draw, pcr_prim.h's SCN_FUSE_280; the early tests: nothing discarded)
     fused_280_ = device_.request_program(SCN_REC_SHADER(pcr_nd280_vert_fuse, &batch_vert),
                                          SCN_REC_SHADER(pcr_prim_early_frag_fuse, &frag));
-    // (normal maps: program 0x000's placed draws of the world with their texture's normal map, scn_bump.h)
+    // (material maps: program 0x000 and 0x280 placed draws and fused 0x280 with their texture's material map, scn_bump.h)
+    bump_fused_280_ = device_.request_program(SCN_REC_SHADER(pcr_nd280_vert_fuse_bump, &batch_vert),
+                                              SCN_REC_SHADER(pcr_prim_early_frag_fuse_bump, &frag));
     if (placed_on_) {
+        Shader *bump_fs = SCN_REC_SHADER(pcr_prim_frag_bump, &frag);
+        Shader *bump_efs = SCN_REC_SHADER(pcr_prim_early_frag_bump, &frag);
         Shader *bump_vs = SCN_REC_SHADER(pcr_nd000_vert_bump, &placed_vert);
-        bump_plain_ = device_.request_program(bump_vs, SCN_REC_SHADER(pcr_prim_frag_bump, &frag));
-        bump_early_ = device_.request_program(bump_vs, SCN_REC_SHADER(pcr_prim_early_frag_bump, &frag));
+        Shader *bump_vs_280 = SCN_REC_SHADER(pcr_nd280_vert_bump, &placed_vert);
+        bump_plain_ = device_.request_program(bump_vs, bump_fs);
+        bump_early_ = device_.request_program(bump_vs, bump_efs);
+        bump_plain_280_ = device_.request_program(bump_vs_280, bump_fs);
+        bump_early_280_ = device_.request_program(bump_vs_280, bump_efs);
     }
 #undef SCN_REC_SHADER
 #undef SCN_REC_SHADER_ONE
@@ -1339,8 +1346,16 @@ void Drawer::record_draw(const Scene &scene, const Pass &pass, uint32_t index, C
                           : pass.kind == PassKind::darken ? (records ? first_rec_[v] : first_[v])
                           : early                         ? (records ? early_rec_[v] : early_[v])
                                                           : (records ? plain_rec_[v] : plain_[v]);
-            if (m.normals && records && bump_plain_ && key.program == (early ? early_rec_[v] : plain_rec_[v])) {
-                key.program = early ? bump_early_ : bump_plain_;
+            if (m.normals && records) {
+                if (key.program == fused_280_ && bump_fused_280_) {
+                    key.program = bump_fused_280_;
+                } else if (v == size_t(Program::nd000) && bump_plain_ &&
+                           key.program == (early ? early_rec_[v] : plain_rec_[v])) {
+                    key.program = early ? bump_early_ : bump_plain_;
+                } else if (v == size_t(Program::nd280) && bump_plain_280_ &&
+                           key.program == (early ? early_rec_[v] : plain_rec_[v])) {
+                    key.program = early ? bump_early_280_ : bump_plain_280_;
+                }
             }
             key.ztest = m.ztest;
             key.zwrite = m.ztest && ap.zwrite;
@@ -1406,6 +1421,9 @@ bool Drawer::settles(const Pass &pass, const Material &m, uint32_t record) const
 size_t Drawer::records_program(const Vulkan::Program *program) const {
     if (program && (program == bump_plain_ || program == bump_early_)) {
         return size_t(Program::nd000);
+    }
+    if (program && (program == bump_plain_280_ || program == bump_early_280_ || program == bump_fused_280_)) {
+        return size_t(Program::nd280);
     }
     size_t v = 0;
     while (v < size_t(Program::count) && program != early_rec_[v] && program != plain_rec_[v]) {
@@ -1610,7 +1628,8 @@ std::vector<DeferredPipelineCompile> Drawer::pipeline_set(std::span<const VkForm
             others.insert(others.end(), {flat_[v], flat_rec_[v]});
         }
     }
-    others.insert(others.end(), {fused_280_, picture_layer_, bump_plain_, bump_early_});
+    others.insert(others.end(), {fused_280_, picture_layer_, bump_plain_, bump_early_, bump_plain_280_, bump_early_280_,
+                                 bump_fused_280_});
     std::erase(firsts, nullptr);
     std::erase(others, nullptr);
     const std::vector<RunKey> first_keys = call_keys(true), other_keys = call_keys(false);
