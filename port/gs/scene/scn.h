@@ -14,6 +14,9 @@ extern "C" {
    in the canvas's place. 0 without a Vulkan device it can use. */
 int scn_open(void *shared_context);
 
+/* Default directory scanned for authored material maps and materials.json (KF4_SCN_MAT_DIR takes precedence if set). */
+void scn_materials_dir(const char *path);
+
 #ifdef __cplusplus
 }
 #endif

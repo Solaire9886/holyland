@@ -22,6 +22,7 @@
 
 #include "finer_pictures.h"
 #include "mip_chain.h"
+#include "material_overrides.h"
 #include "normal_map.h"
 #include "pcr_blend.h"
 #include "pcr_gpu_time.h"
@@ -143,6 +144,8 @@ struct SampledTexture {
     std::array<uint32_t, 256> clut{};
     ImageHandle image;
     ImageHandle normals;       // (KF4_SCN_NORMALS: normal_map.h's, the image's size and levels; null: none)
+    MaterialShaderParams material{}; // (per-texture material override parameters: strength scale, metallic)
+    bool normals_tried = false; // (true once material map generation/lookup ran for this texture)
     uint32_t levels = 1;       // the game's (read as the GS reads them)
     uint32_t image_levels = 1; // the image's: the game's and below them those made on the PC (gpu_levels_for)
     uint32_t finer = 1; // (the image this many times the texture's texels across and down: finer_pictures.h)
@@ -160,6 +163,7 @@ struct SampledTexture {
 struct BoundTexture {
     ImageHandle image;
     ImageHandle normals; // (SRC_SAMPLED: SampledTexture's)
+    MaterialShaderParams material{}; // (SRC_SAMPLED: SampledTexture's)
     const Sampler *sampler = nullptr;
     uint32_t src = SRC_CT32;
     uint32_t levels = 1;
@@ -244,6 +248,12 @@ public:
         }
         const std::vector<Vulkan::Program *> compute = drawer_.compute_programs();
         pcr::warm_drawing(device_, drawer_.pipeline_set(colours, depths), compute);
+        const char *mat_dir_env = getenv("KF4_SCN_MAT_DIR");
+        const char *mat_dump_env = getenv("KF4_SCN_MAT_DUMP");
+        std::string_view mat_dir = (mat_dir_env && mat_dir_env[0]) ? std::string_view(mat_dir_env)
+                                                                   : std::string_view(default_materials_dir());
+        std::string_view dump_dir = (mat_dump_env && mat_dump_env[0]) ? std::string_view(mat_dump_env) : "";
+        material_overrides_.configure(mat_dir, dump_dir);
     }
 
     ~Builder() override {
@@ -327,17 +337,19 @@ public:
         b.y0 = int32_t(bits(b.state.scissor, 32, 11));
         b.y1 = int32_t(bits(b.state.scissor, 48, 11));
         if (bits(b.state.prim, 4, 1)) {
+            const bool wants_normals = wants_material_map(b);
             // (a native batch's texture read whole; the same state as the batch before, with nothing between that
             // changed what the store answers, the same texture. A target's copy too, while nothing is drawn over its
             // pages (drawn_over) and no op writes another image (add_op): as the canvas copies once for the batches it
             // puts together, and without it every batch's copy is an op that ends the pass)
-            if (last_native_.valid && last_native_.state == b.state && last_native_.events == store_events_) {
+            if (last_native_.valid && last_native_.state == b.state && last_native_.events == store_events_ &&
+                (!wants_normals || last_native_.normals_wanted)) {
                 b.texture = last_native_.texture;
                 counts_.textures_reused++;
             } else {
                 b.texture = bind_texture(b.state, 1u << std::min(bits(b.state.tex0, 26, 4), 10u),
-                                         1u << std::min(bits(b.state.tex0, 30, 4), 10u));
-                last_native_ = {true, b.state, store_events_, b.texture, texture_pages(b.state)};
+                                         1u << std::min(bits(b.state.tex0, 30, 4), 10u), wants_normals);
+                last_native_ = {true, b.state, store_events_, b.texture, texture_pages(b.state), wants_normals};
             }
         }
         if (sphere_of_first && fuse_on_ && fuse_280(b)) {
@@ -3998,7 +4010,35 @@ private:
         return cols <= batch_.texture.cols && rows <= batch_.texture.rows;
     }
 
-    BoundTexture bind_texture(const DrawState &s, uint32_t cols, uint32_t rows) {
+    // Whether a native batch qualifies for scene material shading (avoids generating/dumping material maps for 2D UI,
+    // HUD, menus, FMV video frames, sky, water, shadows, additive glows, or when Normal Maps is Off).
+    static bool wants_material_map(const Batch &b) {
+        if (port_normal_maps() <= 0 || !b.native) {
+            return false;
+        }
+        const bool kind_ok = b.nb.kind == RD_KIND_MAP_RECORD || b.nb.kind == RD_KIND_MAP_OBJECT ||
+                             b.nb.kind == RD_KIND_ITEM || b.nb.kind == RD_KIND_PICKED ||
+                             b.nb.kind == RD_KIND_GOLD || b.nb.kind == RD_KIND_ENTITY ||
+                             b.nb.kind == RD_KIND_ARM;
+        if (!kind_ok) {
+            return false;
+        }
+        const bool prog_ok = b.nb.program == NativeProgram::vu1_000 ||
+                             (b.nb.program == NativeProgram::vu1_280 && ((b.nb.instance >> 29) & 1u) == 0u);
+        if (!prog_ok) {
+            return false;
+        }
+        const bool zte = bits(b.state.test, 16, 1) != 0;
+        const uint32_t ztst = bits(b.state.test, 17, 2);
+        const bool zwrite = bits(b.state.zbuf, 32, 1) == 0;
+        if (!zte || (ztst == 1 && !zwrite) || b.shader_blend) {
+            return false;
+        }
+        const BlendChoice blend = choose_blend(b.state.alpha, bits(b.state.prim, 6, 1) != 0);
+        return !(blend.enable && blend.dst == VK_BLEND_FACTOR_ONE);
+    }
+
+    BoundTexture bind_texture(const DrawState &s, uint32_t cols, uint32_t rows, bool wants_normals = false) {
         BoundTexture b;
         TextureRegs regs = {s.tex0, s.tex1, s.miptbp1, s.miptbp2, s.clamp};
         uint32_t psm = bits(s.tex0, 20, 6);
@@ -4009,12 +4049,13 @@ private:
         b.src = source_of(psm);
         if (a.source == TextureSource::FromUploads && a.texture) {
             if (sampler_reads(s, *a.texture)) {
-                SampledTexture *t = sampled_texture(a, s);
+                SampledTexture *t = sampled_texture(a, s, wants_normals);
                 if (!t) {
                     return b;
                 }
                 b.image = t->image;
                 b.normals = t->normals;
+                b.material = t->material;
                 b.src = SRC_SAMPLED;
                 b.levels = t->levels;
                 if (t->finer > 1) {
@@ -4140,7 +4181,7 @@ private:
 
     // A texture as the GPU's sampler reads it: decoded once, the CLUT's colours and TEXA in it, kept by all it was made
     // from (the design's materials: an image kept by its key)
-    SampledTexture *sampled_texture(const TextureAnswer &a, const DrawState &s) {
+    SampledTexture *sampled_texture(const TextureAnswer &a, const DrawState &s, bool wants_normals) {
         const DecodedTexture &d = *a.texture;
         uint32_t psm = bits(s.tex0, 20, 6);
         uint64_t texa = s.texa & (0xFFu | 1u << 15 | uint64_t(0xFF) << 32);
@@ -4163,8 +4204,23 @@ private:
         auto found = sampled_.find(h);
         if (found != sampled_.end() && found->second.made_from(a.key, texa, clut.rgba, asked) &&
             found->second.sign == sign) {
-            found->second.used = frame_;
-            return &found->second;
+            SampledTexture &t = found->second;
+            // Lazily build the companion material map if Normal Maps was enabled after this 3D texture was cached
+            if (wants_normals && !t.normals_tried && t.finer == 1) {
+                std::vector<uint32_t> colours = colour_texels(d, psm, clut, texa);
+                ImageCreateInfo info =
+                    ImageCreateInfo::immutable_2d_image(d.width_px, d.height_px, VK_FORMAT_R8G8B8A8_UNORM);
+                uint64_t normals_bytes = 0;
+                t.normals = normal_image(std::span(colours).first(size_t(info.width) * info.height), info,
+                                         uint32_t(bits(s.clamp, 0, 4)), t.material, normals_bytes);
+                t.normals_tried = true;
+                if (normals_bytes > 0) {
+                    t.image_bytes += normals_bytes;
+                    texture_added(vram_diag::Site::sampled_texture, normals_bytes);
+                }
+            }
+            t.used = frame_;
+            return &t;
         }
         std::vector<uint32_t> colours = colour_texels(d, psm, clut, texa);
         // (the game's fonts, word pictures and buttons: four times as fine, their English letters and buttons drawn
@@ -4209,13 +4265,17 @@ private:
             return nullptr;
         }
         uint64_t bytes = vram_diag::approx_bytes(info.width, info.height, info.levels, 4);
-        // (the game's own pictures alone: not a finer one's or a mod's sign. The wrap is the first draw's that made the
-        // texture)
+        // (only for qualifying 3D native batches when Normal Maps is enabled; lazily generated on cache hit if toggled
+        // live in F1 Graphics. Avoids wasting CPU/VRAM on FMVs, HUD, menus, and runs with Normal Maps Off)
         ImageHandle normals;
-        if (finer == 1) { // (always: the strength is live)
+        MaterialShaderParams mat_params{};
+        bool normals_tried = false;
+        if (wants_normals && finer == 1) {
+            uint64_t normals_bytes = 0;
             normals = normal_image(std::span(colours).first(size_t(info.width) * info.height), info,
-                                   uint32_t(bits(s.clamp, 0, 4)));
-            bytes += normals ? bytes : 0;
+                                   uint32_t(bits(s.clamp, 0, 4)), mat_params, normals_bytes);
+            normals_tried = true;
+            bytes += normals_bytes;
         }
         texture_added(vram_diag::Site::sampled_texture, bytes);
         counts_.textures_uploaded++;
@@ -4228,6 +4288,8 @@ private:
         t.clut = clut.rgba;
         t.image = image;
         t.normals = normals;
+        t.material = mat_params;
+        t.normals_tried = normals_tried;
         t.image_bytes = bytes;
         t.levels = d.levels;
         t.image_levels = uint32_t(data.size());
@@ -4244,23 +4306,49 @@ private:
         return &t;
     }
 
-    // A texture's normal map (normal_map.h), of the colour image's size and levels; wrap: CLAMP's WMS and WMT
-    ImageHandle normal_image(std::span<const uint32_t> texels, ImageCreateInfo info, uint32_t wrap) {
+    // A texture's packed material map (normal_map.h / material_overrides.h); authored sidecars may be 1x, 2x, or 4x
+    // the colour image's resolution; wrap: CLAMP's WMS and WMT
+    ImageHandle normal_image(std::span<const uint32_t> texels, ImageCreateInfo info, uint32_t wrap,
+                             MaterialShaderParams &out_params, uint64_t &out_bytes) {
+        out_params = {};
+        out_bytes = 0;
         HeightMap map = {info.width, info.height, (wrap & 3) == 0 ? Edge::wrap : Edge::clamp,
                          (wrap >> 2) == 0 ? Edge::wrap : Edge::clamp};
-        std::vector<std::vector<uint32_t>> levels = {normal_map_from(texels, map, 4.0f) /* strength 1: the shader scales it */};
-        std::vector<ImageInitialData> data;
-        for (uint32_t l = 1; l < info.levels; l++) {
-            levels.push_back(normal_map_halved(levels.back(), std::max(info.width >> (l - 1), 1u),
-                                               std::max(info.height >> (l - 1), 1u)));
+        ResolvedMaterial mat = material_overrides_.resolve(texels, map, 4.0f /* strength 1: the shader scales it */);
+        out_params = mat.params;
+        if (mat.skipped || mat.texels.empty() || mat.width == 0 || mat.height == 0) {
+            return {};
         }
-        for (uint32_t l = 0; l < info.levels; l++) {
+        uint32_t mip_levels = 1;
+        for (uint32_t w = mat.width, h = mat.height; w > 1 || h > 1;
+             w = std::max(w / 2, 1u), h = std::max(h / 2, 1u)) {
+            mip_levels++;
+        }
+        ImageCreateInfo mat_info =
+            ImageCreateInfo::immutable_2d_image(mat.width, mat.height, VK_FORMAT_R8G8B8A8_UNORM);
+        mat_info.levels = mip_levels;
+        mat_info.misc = 0;
+
+        std::vector<std::vector<uint32_t>> levels;
+        levels.reserve(mip_levels);
+        levels.push_back(std::move(mat.texels));
+        std::vector<ImageInitialData> data;
+        data.reserve(mip_levels);
+        for (uint32_t l = 1; l < mip_levels; l++) {
+            levels.push_back(normal_map_halved(levels.back(), std::max(mat.width >> (l - 1), 1u),
+                                               std::max(mat.height >> (l - 1), 1u)));
+        }
+        for (uint32_t l = 0; l < mip_levels; l++) {
             if (levels[l].empty()) {
                 return {};
             }
-            data.push_back({levels[l].data(), std::max(info.width >> l, 1u), std::max(info.height >> l, 1u)});
+            data.push_back({levels[l].data(), std::max(mat.width >> l, 1u), std::max(mat.height >> l, 1u)});
         }
-        return make_image(info, data.data());
+        ImageHandle img = make_image(mat_info, data.data());
+        if (img) {
+            out_bytes = vram_diag::approx_bytes(mat_info.width, mat_info.height, mat_info.levels, 4);
+        }
+        return img;
     }
 
     // Whether a sampled texture is read at the GPU's own level (PCR_TEX1_GPU_LEVELS) with the anisotropy asked: with
@@ -5457,9 +5545,13 @@ private:
             const bool additive = m.blend.enable && m.blend.dst == VK_BLEND_FACTOR_ONE;
             if (bump_prog && !additive && m.ztest && !dest && b.texture.src == SRC_SAMPLED && b.texture.normals) {
                 m.normals = b.texture.normals;
-                // (scn_bump.h: bits 0-15 strength in 256ths, bits 26-28 diagnostic view 0..5, bit 29 shading light)
-                push.dest_offset[1] = (normals_percent * 256 / 100) | ((normals_show_ & 7) << 26) |
-                                      (port_normal_maps_shading() ? 1 << 29 : 0);
+                // (scn_bump.h: bits 0-15 strength in 256ths, bits 16-23 uniform metallic, bit 24 alpha_is_metallic,
+                // bit 25 bump active, bits 26-28 diagnostic view 0..6, bit 29 shading light)
+                const int strength =
+                    std::clamp((normals_percent * int(b.texture.material.strength_scale_256) + 50) / 100, 0, 65535);
+                push.dest_offset[1] = strength | (int(b.texture.material.metallic) << 16) |
+                                      (b.texture.material.alpha_is_metallic ? 1 << 24 : 0) | (1 << 25) |
+                                      ((normals_show_ & 7) << 26) | (port_normal_maps_shading() ? 1 << 29 : 0);
                 counts_.bumped_draws++;
             } else {
                 counts_.unbumped_world_draws++;
@@ -5829,7 +5921,8 @@ private:
     HangNotes &notes_;
     Drawer drawer_;
     TextureStore store_;
-    // (KF4_SCN_NORMALS_SHOW=1..5: 1 light source, 2 normals, 3 roughness, 4 specular reflectance, 5 specular light)
+    MaterialOverrideStore material_overrides_;
+    // (KF4_SCN_NORMALS_SHOW=1..6: 1 light source, 2 normals, 3 roughness, 4 specular, 5 specular light, 6 metallic)
     const int normals_show_ = getenv("KF4_SCN_NORMALS_SHOW") ? std::clamp(atoi(getenv("KF4_SCN_NORMALS_SHOW")), 0, 7) : 0;
     Scene scene_;
     // (KF4_SCN_BETWEEN_BOUND) the frame's scene kept for its pictures between's bound
@@ -5889,6 +5982,7 @@ private:
         uint64_t events = 0;
         BoundTexture texture;
         std::bitset<512> pages; // (what its texture reads: every level's)
+        bool normals_wanted = false;
     } last_native_;
 
     // The pages a draw's texture may read: each level's (TEX0's, MIPTBP1's and MIPTBP2's), as the store reads them

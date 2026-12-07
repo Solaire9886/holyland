@@ -160,6 +160,7 @@ void main() {
             v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
             v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
             v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
+            v_bump_lcol = vec4(0.0);
 #endif
         }
         vec4 fog = draws[record].fog;
@@ -204,6 +205,7 @@ void main() {
         v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
         v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
         v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
+        v_bump_lcol = vec4(0.0);
     }
 #endif
 }
@@ -302,6 +304,7 @@ void main() {
             v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
             v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
             v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
+            v_bump_lcol = vec4(0.0);
 #endif
         }
         v_fog = d.fog.z + d.fog.w * qn; // (the fragment stage clamps it to 0..255)
@@ -368,6 +371,7 @@ void main() {
         v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
         v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
         v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
+        v_bump_lcol = vec4(0.0);
     }
 #endif
 }

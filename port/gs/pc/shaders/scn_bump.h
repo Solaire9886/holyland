@@ -7,16 +7,19 @@
 // modulates diffuse by the perturbed normal, and adds gamma-correct GGX specular + grazing Fresnel tinted by the
 // game's vertex lighting before fog.
 // The draw's record: dest_offset.x is the material map's index in the texture table (R=Nx, G=Ny, B=roughness,
-// A=specular); dest_offset.y packs strength in 256ths (bits 0..15), diagnostic view mode 0..5 (bits 26..28: 1 light
-// source, 2 normals, 3 roughness, 4 specular reflectance, 5 specular light), and shading-derived light enable (bit 29).
+// A=specular or per-texel metallic when bit 24 is set); dest_offset.y packs strength in 256ths (bits 0..15), uniform
+// metallic weight (bits 16..23), alpha_is_metallic (bit 24), bump_active (bit 25), diagnostic view mode 0..6
+// (bits 26..28: 1 light source, 2 normals, 3 roughness, 4 specular reflectance, 5 specular light, 6 metallic), and
+// shading-derived light enable (bit 29).
+float bump_luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
 #ifdef PCR_STAGE_VERTEX
 layout(location = 6) noperspective out vec4 v_bump_pos;   // (xyz: view-space pos * q; w: q)
 layout(location = 7) noperspective out vec4 v_bump_nrm;   // (xyz: view-space normal * q; w: baked shade luma * q)
 layout(location = 8) noperspective out vec4 v_bump_light; // (xyz: view-space light dir * q; w: game light share * q)
-
-float bump_luma(vec3 c) {
-    return dot(c, vec3(0.299, 0.587, 0.114));
-}
+layout(location = 9) noperspective out vec4 v_bump_lcol;  // (xyz: active game light RGB * q; w: 0)
 
 #ifdef SCN_BUMP_280
 vec3 bump_unproj_280(vec4 c, float cx, float cy, float inv_sx, float inv_sy) {
@@ -34,15 +37,19 @@ void bump_vertex_280(uint slot, uint record, uvec4 rgba, float q, bool moving) {
 
     mat4 dirs = draws[record].light_dir[s], cols = draws[record].light_col;
     vec3 light_m = vec3(0.0);
+    vec3 light_rgb = vec3(0.0);
     float game = 0.0;
     for (int k = 0; k < 3; k++) {
         vec3 to = vec3(dirs[0][k], dirs[1][k], dirs[2][k]);
         float tlen2 = dot(to, to);
         if (tlen2 > 1e-12) {
             vec3 dir = to * inversesqrt(tlen2);
-            float w = bump_luma(cols[k].rgb) * max(dot(n_m, dir), 0.0);
+            float ndl_k = max(dot(n_m, dir), 0.0);
+            vec3 lc = max(cols[k].rgb, vec3(0.0)) * ndl_k;
+            float w = bump_luma(lc);
             if (w > 0.0) {
                 light_m += dir * w;
+                light_rgb += lc;
                 game += w;
             }
         }
@@ -52,9 +59,12 @@ void bump_vertex_280(uint slot, uint record, uvec4 rgba, float q, bool moving) {
         vec4 ppos = draws[record].point_pos[ps + l];
         vec3 to = ppos.xyz - pos_m;
         float p = dot(to, to);
-        float w = bump_luma(draws[record].point_col[l].rgb) / 128.0 * max(1.0 - p * ppos.w, 0.0);
+        float att = max(1.0 - p * draws[record].point_pos[l].w, 0.0);
+        vec3 pc_l = max(draws[record].point_col[l].rgb, vec3(0.0)) * (att / 128.0);
+        float w = bump_luma(pc_l);
         if (w > 0.0 && p > 1e-6 && dot(n_m, to) > 0.0) {
             light_m += to * (w * inversesqrt(p));
+            light_rgb += pc_l;
             game += w;
         }
     }
@@ -75,8 +85,8 @@ void bump_vertex_280(uint slot, uint record, uvec4 rgba, float q, bool moving) {
     n_v = nv_len2 > 1e-12 ? n_v * inversesqrt(nv_len2) : vec3(0.0, 0.0, -1.0);
 
     vec3 l_v = mv3 * light_m;
-    // Gentle view-space overhead fill when game lights are weak
-    vec3 up_v = vec3(0.32, -0.88, 0.34);
+    // Balanced three-quarter overhead fill when game lights are weak (catches both vertical and horizontal seams)
+    vec3 up_v = vec3(0.46, -0.76, 0.46);
     up_v -= n_v * dot(n_v, up_v);
     float up_len2 = dot(up_v, up_v);
     vec3 fallback_v = up_len2 > 1e-6 ? normalize(n_v * 1.15 + up_v * inversesqrt(up_len2) * 0.85) : n_v;
@@ -107,6 +117,7 @@ void bump_vertex_280(uint slot, uint record, uvec4 rgba, float q, bool moving) {
     v_bump_pos = vec4(pos_v * q, q);
     v_bump_nrm = vec4(n_v * q, shade * q);
     v_bump_light = vec4(l_v * q, share * q);
+    v_bump_lcol = vec4(light_rgb * q, 0.0);
 }
 #else
 // Program 0x000 (world, rigid map objects, items) per-vertex view-space frame and smooth light direction.
@@ -118,15 +129,19 @@ void bump_vertex(uint at, uint record, uvec4 rgba, float q, bool moving) {
 
     mat4 dirs = draws[record].light_dir, cols = draws[record].light_col;
     vec3 light_m = vec3(0.0);
+    vec3 light_rgb = vec3(0.0);
     float game = 0.0;
     for (int k = 0; k < 3; k++) {
         vec3 to = vec3(dirs[0][k], dirs[1][k], dirs[2][k]);
         float tlen2 = dot(to, to);
         if (tlen2 > 1e-12) {
             vec3 dir = to * inversesqrt(tlen2);
-            float w = bump_luma(cols[k].rgb) * max(dot(n_m, dir), 0.0);
+            float ndl_k = max(dot(n_m, dir), 0.0);
+            vec3 lc = max(cols[k].rgb, vec3(0.0)) * ndl_k;
+            float w = bump_luma(lc);
             if (w > 0.0) {
                 light_m += dir * w;
+                light_rgb += lc;
                 game += w;
             }
         }
@@ -135,16 +150,19 @@ void bump_vertex(uint at, uint record, uvec4 rgba, float q, bool moving) {
         vec4 ppos = draws[record].point_pos[l];
         vec3 to = ppos.xyz - pos_m;
         float p = dot(to, to);
-        float w = bump_luma(draws[record].point_col[l].rgb) / 128.0 * max(1.0 - p * ppos.w, 0.0);
+        float att = max(1.0 - p * ppos.w, 0.0);
+        vec3 pc_l = max(draws[record].point_col[l].rgb, vec3(0.0)) * (att / 128.0);
+        float w = bump_luma(pc_l);
         if (w > 0.0 && p > 1e-6 && dot(n_m, to) > 0.0) {
             light_m += to * (w * inversesqrt(p));
+            light_rgb += pc_l;
             game += w;
         }
     }
 
-    // Smooth overhead fill (game Y is down) in model space, biased toward n_m so it stays gently above the horizon
+    // Balanced three-quarter overhead fill (game Y is down) in model space so both vertical & horizontal joints read
     mat3 model3 = mat3(draws[record].model);
-    vec3 up_m = transpose(model3) * vec3(0.32, -0.88, 0.34);
+    vec3 up_m = transpose(model3) * vec3(0.46, -0.76, 0.46);
     up_m -= n_m * dot(n_m, up_m);
     float up_len2 = dot(up_m, up_m);
     vec3 fallback_m = up_len2 > 1e-6 ? normalize(n_m * 1.15 + up_m * inversesqrt(up_len2) * 0.85) : n_m;
@@ -188,15 +206,18 @@ void bump_vertex(uint at, uint record, uvec4 rgba, float q, bool moving) {
     v_bump_pos = vec4(pos_v * q, q);
     v_bump_nrm = vec4(n_v * q, shade * q);
     v_bump_light = vec4(l_v * q, share * q);
+    v_bump_lcol = vec4(light_rgb * q, 0.0);
 }
 #endif
 #else
 layout(location = 6) noperspective in vec4 v_bump_pos;
 layout(location = 7) noperspective in vec4 v_bump_nrm;
 layout(location = 8) noperspective in vec4 v_bump_light;
+layout(location = 9) noperspective in vec4 v_bump_lcol;
 
-// c: modulated diffuse colour before fog; vc: vertex lighting colour (128 = 1.0x); uv/dx/dy in texels
-uvec3 bumped(uvec3 c, uvec3 vc, vec2 uv, vec2 dx, vec2 dy) {
+// c: modulated diffuse colour before fog; vc: vertex lighting colour (128 = 1.0x); albedo: unlit texture colour;
+// uv/dx/dy in texels
+uvec3 bumped(uvec3 c, uvec3 vc, uvec3 albedo, vec2 uv, vec2 dx, vec2 dy) {
     float inv_q = 1.0 / max(abs(v_bump_pos.w), 1e-12);
     vec3 P = v_bump_pos.xyz * inv_q;
     vec3 N = v_bump_nrm.xyz * inv_q;
@@ -263,7 +284,11 @@ uvec3 bumped(uvec3 c, uvec3 vc, vec2 uv, vec2 dx, vec2 dy) {
     float strength = float(pc.dest_offset.y & 0xFFFF) / 256.0;
     vec3 n_ts = normalize(vec3(nxy * strength, nz));
     float roughness = t.b;
-    float specular = t.a;
+    bool alpha_is_metallic = (pc.dest_offset.y & (1 << 24)) != 0;
+    // In alpha_is_metallic mode, attenuate dielectric specular by roughness so rough organic surfaces (like wood)
+    // keep their saturated albedo instead of picking up a flat white glaze, while smooth dielectrics stay reflective.
+    float specular = alpha_is_metallic ? 0.5 * clamp(1.0 - 0.65 * roughness, 0.15, 1.0) : t.a;
+    float metallic = alpha_is_metallic ? t.a : float((pc.dest_offset.y >> 16) & 0xFF) / 255.0;
 
     if (show == 2) {
         return uvec3(clamp(n_ts * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5);
@@ -273,6 +298,9 @@ uvec3 bumped(uvec3 c, uvec3 vc, vec2 uv, vec2 dx, vec2 dy) {
     }
     if (show == 4) {
         return uvec3(uint(clamp(specular, 0.0, 1.0) * 255.0 + 0.5));
+    }
+    if (show == 6) {
+        return uvec3(uint(clamp(metallic, 0.0, 1.0) * 255.0 + 0.5));
     }
 
     // Per-pixel tangent basis (T along +U, B along +V) in view space: handles any handedness and mirrored UVs
@@ -293,13 +321,17 @@ uvec3 bumped(uvec3 c, uvec3 vc, vec2 uv, vec2 dx, vec2 dy) {
         }
     }
 
-    // 1. Diffuse normal modulation relative to flat smooth normal N
+    // 1. Diffuse normal modulation relative to flat smooth normal N + micro-cavity AO from recessed seams/cracks
+    // (carves rich, colour-preserving depth into plank joints, knotholes, and masonry even when L is nearly parallel)
     float ndl_flat = max(dot(N, L), 0.38);
     float ndl_bump = max(dot(Nw, L), 0.0);
-    float diff_ratio = clamp(ndl_bump / ndl_flat, 0.52, 1.42);
-    vec3 diff_srgb = clamp(vec3(c) * diff_ratio / 255.0, 0.0, 1.0);
+    float diff_ratio = clamp(ndl_bump / ndl_flat, 0.45, 1.50);
+    float micro_ao = mix(mix(0.76, 1.04, clamp((1.0 - roughness) * 2.2, 0.0, 1.0)), 1.0, metallic);
+    float metal_diff_scale = 1.0 - 0.65 * metallic * (1.0 - 0.35 * roughness);
+    vec3 diff_srgb = clamp(vec3(c) * (diff_ratio * micro_ao * metal_diff_scale) / 255.0, 0.0, 1.0);
 
-    // 2. GGX microfacet specular + Schlick Fresnel (dielectric F0 = 0.08 * specular; 0.5 -> 0.04)
+    // 2. GGX microfacet specular + Schlick Fresnel (dielectric F0 = 0.08 * specular; metallic F0 tracks albedo value
+    // so dark wrought iron keeps dark iron reflectance while bright steel/gold reflect strongly)
     float ndv = max(dot(Nw, V), 0.02);
     float ndl = ndl_bump;
     vec3 H = normalize(L + V);
@@ -316,18 +348,40 @@ uvec3 bumped(uvec3 c, uvec3 vc, vec2 uv, vec2 dx, vec2 dy) {
     float gl = ndl / (ndl * (1.0 - k) + k);
     float vis = (gv * gl) / max(4.0 * ndl * ndv, 0.001);
 
-    float f0 = 0.08 * specular;
-    float F = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
-    float direct_spec = D * vis * F * ndl;
+    vec3 albedo_srgb = vec3(albedo) / 255.0;
+    vec3 albedo_lin = albedo_srgb * albedo_srgb;
+    vec3 metal_f0 = clamp(albedo_lin * 0.78 + albedo_srgb * 0.24 + vec3(0.07), vec3(0.0), vec3(0.95));
+    vec3 f0 = mix(vec3(0.08 * specular), metal_f0, metallic);
 
-    // 3. Roughness-attenuated grazing Fresnel sheen (subtle rim on damp/worn stone and bevels)
+    vec3 F = f0 + (vec3(1.0) - f0) * pow(1.0 - vdh, 5.0);
+    vec3 direct_spec = D * vis * F * ndl;
+
+    // 3. Roughness-attenuated grazing Fresnel sheen (kept grazing-weighted on metals so face-on dark iron is not
+    // washed out to bright silver; subtly warmed toward surface albedo hue on rough fibrous dielectrics like wood so
+    // grazing sheen does not desaturate dark brown wood to grey)
     float smooth_fac = (1.0 - roughness) * (1.0 - roughness);
-    float f_grazing = f0 + (max(1.0 - roughness, f0) - f0) * pow(1.0 - ndv, 4.0);
-    float rim_spec = f_grazing * smooth_fac * specular * 0.35;
+    float graze = pow(1.0 - ndv, 4.0);
+    vec3 albedo_hue = clamp(albedo_srgb / max(bump_luma(albedo_srgb), 0.08), vec3(0.5), vec3(1.6));
+    float rough_tint = smoothstep(0.42, 0.85, roughness);
+    vec3 f_dielectric_rim = (f0 + (max(vec3(1.0 - roughness), f0) - f0) * graze) *
+                            mix(vec3(1.0), albedo_hue, rough_tint * 0.55);
+    vec3 f_metal_rim = f0 * (0.14 + 0.86 * graze) + max(vec3(1.0 - roughness) - f0, vec3(0.0)) * (graze * 0.35);
+    vec3 rim_spec = mix(f_dielectric_rim * (specular * 0.35), f_metal_rim * 0.32, metallic) * smooth_fac;
 
-    // Tint specular by the game's vertex light (128 = 1.0x) in linear space so shadows stay dark and torches reflect warm
+    // Tint specular by nearby active game lights (point torches/fires/spells + directional) blended with the vertex
+    // lighting colour vc (128 = 1.0x), keeping shadow brightness gated by vc while preserving warm/coloured light hues
     vec3 lit_srgb = clamp(vec3(vc) / 128.0, 0.0, 1.6);
-    vec3 lit_lin = lit_srgb * lit_srgb;
+    float vc_lum = max(bump_luma(lit_srgb), 1e-4);
+    vec3 vc_chroma = mix(lit_srgb, clamp(lit_srgb * (lit_srgb / vc_lum), vec3(0.0), vec3(2.0)), 0.35);
+    vec3 active_lcol = max(v_bump_lcol.rgb * inv_q, vec3(0.0));
+    float active_lum = bump_luma(active_lcol);
+    vec3 spec_tint_srgb = vc_chroma;
+    if (active_lum > 1e-4) {
+        vec3 active_hue = clamp(active_lcol / active_lum, vec3(0.0), vec3(2.2));
+        float active_w = clamp(active_lum / (active_lum + 0.18), 0.0, 0.85);
+        spec_tint_srgb = mix(vc_chroma, active_hue * vc_lum, active_w);
+    }
+    vec3 lit_lin = spec_tint_srgb * spec_tint_srgb;
     vec3 spec_lin = lit_lin * (direct_spec * 2.4 + rim_spec);
     // Soft shoulder so bright torches don't clip specular highlights harshly
     spec_lin = spec_lin / (1.0 + spec_lin * 0.6);

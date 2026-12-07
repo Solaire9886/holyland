@@ -662,42 +662,49 @@ bool pcr_exact_depth() {
 // the GS's integers (a macro, so that the shaders that use it once are as they were)
 #ifdef SCN_BUMP
 #include "scn_bump.h"
-#define PCR_BUMP(c, vc) if ((pc.dest_offset.y & 0xFFFF) != 0) { c.rgb = bumped(c.rgb, vc.rgb, texture_uv(), uv_dx, uv_dy); }
+#define PCR_BUMP(c, vc, albedo) \
+    if ((pc.dest_offset.y & (1 << 25)) != 0) { \
+        c.rgb = bumped(c.rgb, vc.rgb, albedo, texture_uv(), uv_dx, uv_dy); \
+    }
 #else
-#define PCR_BUMP(c, vc)
+#define PCR_BUMP(c, vc, albedo)
 #endif
 
 #define PCR_TEXTURE_AND_FOG(c, vc) \
-    if ((pc.flags & PCR_F_TME) != 0u) { \
-        uvec4 t = sample_texture(); \
-        bool tcc = (pc.flags & PCR_F_TCC) != 0u; \
-        switch ((pc.flags >> PCR_F_TFX_SHIFT) & 3u) { \
-        case 0u: /* MODULATE */ \
-            c.rgb = min((t.rgb * vc.rgb) >> 7, uvec3(255u)); \
-            c.a = tcc ? min((t.a * vc.a) >> 7, 255u) : vc.a; \
-            break; \
-        case 1u: /* DECAL */ \
-            c.rgb = t.rgb; \
-            c.a = tcc ? t.a : vc.a; \
-            break; \
-        case 2u: /* HIGHLIGHT */ \
-            c.rgb = min(((t.rgb * vc.rgb) >> 7) + vc.a, uvec3(255u)); \
-            c.a = tcc ? min(t.a + vc.a, 255u) : vc.a; \
-            break; \
-        default: /* HIGHLIGHT2 */ \
-            c.rgb = min(((t.rgb * vc.rgb) >> 7) + vc.a, uvec3(255u)); \
-            c.a = tcc ? t.a : vc.a; \
-            break; \
+    { \
+        uvec3 pcr_albedo = c.rgb; \
+        if ((pc.flags & PCR_F_TME) != 0u) { \
+            uvec4 t = sample_texture(); \
+            pcr_albedo = t.rgb; \
+            bool tcc = (pc.flags & PCR_F_TCC) != 0u; \
+            switch ((pc.flags >> PCR_F_TFX_SHIFT) & 3u) { \
+            case 0u: /* MODULATE */ \
+                c.rgb = min((t.rgb * vc.rgb) >> 7, uvec3(255u)); \
+                c.a = tcc ? min((t.a * vc.a) >> 7, 255u) : vc.a; \
+                break; \
+            case 1u: /* DECAL */ \
+                c.rgb = t.rgb; \
+                c.a = tcc ? t.a : vc.a; \
+                break; \
+            case 2u: /* HIGHLIGHT */ \
+                c.rgb = min(((t.rgb * vc.rgb) >> 7) + vc.a, uvec3(255u)); \
+                c.a = tcc ? min(t.a + vc.a, 255u) : vc.a; \
+                break; \
+            default: /* HIGHLIGHT2 */ \
+                c.rgb = min(((t.rgb * vc.rgb) >> 7) + vc.a, uvec3(255u)); \
+                c.a = tcc ? t.a : vc.a; \
+                break; \
+            } \
         } \
-    } \
-    PCR_BUMP(c, vc) \
-    if ((pc.flags & PCR_F_FGE) != 0u) { \
-        /* the GS's fog as paraLLEl-GS has it: F rounded, the colour the fog colour plus (C - FOGCOL) * F / 256 \
-           rounded (F 255 leaves a colour as it is). Truncated, every fogged pixel came out a step darker than the \
-           GS's: at map 000 against --renderer gs, 11% of pixels exact before, 46% after, 2026-11-21 */ \
-        int f = int(roundEven(clamp(v_fog, 0.0, 255.0))); \
-        ivec3 fog = ivec3(pc.fogcol & 0xFFu, (pc.fogcol >> 8) & 0xFFu, (pc.fogcol >> 16) & 0xFFu); \
-        c.rgb = uvec3(fog + (((ivec3(c.rgb) - fog) * f + 128) >> 8)); \
+        PCR_BUMP(c, vc, pcr_albedo) \
+        if ((pc.flags & PCR_F_FGE) != 0u) { \
+            /* the GS's fog as paraLLEl-GS has it: F rounded, the colour the fog colour plus (C - FOGCOL) * F / 256 \
+               rounded (F 255 leaves a colour as it is). Truncated, every fogged pixel came out a step darker than the \
+               GS's: at map 000 against --renderer gs, 11% of pixels exact before, 46% after, 2026-11-21 */ \
+            int f = int(roundEven(clamp(v_fog, 0.0, 255.0))); \
+            ivec3 fog = ivec3(pc.fogcol & 0xFFu, (pc.fogcol >> 8) & 0xFFu, (pc.fogcol >> 16) & 0xFFu); \
+            c.rgb = uvec3(fog + (((ivec3(c.rgb) - fog) * f + 128) >> 8)); \
+        } \
     }
 
 #ifdef SCN_FUSE_280

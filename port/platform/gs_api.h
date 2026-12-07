@@ -22,6 +22,9 @@ static inline int gsr_open(void *shared_context) {
 static inline int gsr_open_scene(void *shared_context) {
     return scn_open(shared_context);
 }
+static inline void gsr_materials_dir(const char *path) {
+    scn_materials_dir(path);
+}
 static inline void gsr_hang_reports_in(const char *folder) {
     pcr_hang_reports_in(folder);
 }
