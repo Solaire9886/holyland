@@ -21,9 +21,27 @@ struct HeightMap {
     Edge across = Edge::wrap, down = Edge::wrap;
 };
 
+// Post-derivation material adjustments (applied by presets or per-texture rules in material_overrides.h).
+struct MaterialAdjust {
+    float roughness_bias = 0.0f; // additive shift to perceptual roughness (clamped to [0.06, 0.99])
+    float specular_scale = 1.0f; // multiplier on dielectric specular reflectance (ignored when alpha is metallic)
+    float seam_carve = 0.35f;    // recessed crack/plank-joint chamfer weight (0 = none, 1 = deep beveled planks)
+};
+
 // The packed material map (Nx, Ny, roughness, specular) of width * height texels. strength: the height of white over
 // black, in texels. Empty if texels is smaller than the map or the map is empty.
-std::vector<uint32_t> normal_map_from(std::span<const uint32_t> texels, const HeightMap &map, float strength);
+std::vector<uint32_t> normal_map_from(std::span<const uint32_t> texels, const HeightMap &map, float strength,
+                                      const MaterialAdjust &adjust = {});
+
+// Mask-guided region-isolated material derivation: normalizes contrast and derives relief/roughness independently
+// inside dielectric (metal_mask < 128) and metallic (metal_mask >= 128) regions, adds a proud bevel step across the
+// mask boundary so dark metal trim protrudes over lighter wood/stone/leather, and packs (Nx, Ny, roughness, metallic).
+std::vector<uint32_t> normal_map_from_masked(std::span<const uint32_t> texels, std::span<const uint8_t> metal_mask,
+                                             const HeightMap &map, float strength,
+                                             const MaterialAdjust &adjust = {});
+
+// Applies roughness_bias and (unless alpha_is_metallic) specular_scale in-place to a packed RGBA8 material map.
+void normal_map_apply_adjust(std::span<uint32_t> packed, const MaterialAdjust &adjust, bool alpha_is_metallic = false);
 
 // The next mip level down (each side halved, 1 at least): averages normal slopes, folds sub-texel normal variance into
 // roughness (preventing distant specular shimmer), and averages specular reflectance.

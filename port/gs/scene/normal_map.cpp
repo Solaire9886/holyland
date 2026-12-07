@@ -103,15 +103,13 @@ void bilateral_into(const std::vector<float> &src, std::vector<float> &dst, cons
     }
 }
 
-// Robust per-texture contrast normalization using a 256-bin stack histogram (5th to 95th percentile).
-// Lifts dark, narrow-range 4-bit PS2 textures onto a consistent [0, 1] relief scale without amplifying flat surfaces.
-void normalize_contrast(std::vector<float> &luma) {
-    uint32_t hist[256] = {};
-    for (float v : luma) {
-        int bin = std::clamp(int(std::lround(v * 255.0f)), 0, 255);
-        hist[bin]++;
+// Computes 5th..95th percentile (p_lo, inv_span) from a 256-bin luma histogram with a minimum span floor.
+void histogram_range(const uint32_t hist[256], size_t count, float min_span, float &p_lo, float &inv_span) {
+    if (count == 0) {
+        p_lo = 0.0f;
+        inv_span = 1.0f;
+        return;
     }
-    const size_t count = luma.size();
     const size_t lo_target = count / 20;
     const size_t hi_target = count - 1 - count / 20;
     size_t acc = 0;
@@ -128,10 +126,21 @@ void normalize_contrast(std::vector<float> &luma) {
             break;
         }
     }
-    float p_lo = float(b_lo) / 255.0f;
+    p_lo = float(b_lo) / 255.0f;
     float span = float(b_hi - b_lo) / 255.0f;
-    // Floor the denominator so nearly flat surfaces are not stretched into noisy relief
-    float inv_span = 1.0f / std::max(span, 0.25f);
+    inv_span = 1.0f / std::max(span, min_span);
+}
+
+// Robust per-texture contrast normalization using a 256-bin stack histogram (5th to 95th percentile).
+// Lifts dark, narrow-range 4-bit PS2 textures onto a consistent [0, 1] relief scale without amplifying flat surfaces.
+void normalize_contrast(std::vector<float> &luma) {
+    uint32_t hist[256] = {};
+    for (float v : luma) {
+        int bin = std::clamp(int(std::lround(v * 255.0f)), 0, 255);
+        hist[bin]++;
+    }
+    float p_lo = 0.0f, inv_span = 1.0f;
+    histogram_range(hist, luma.size(), 0.25f, p_lo, inv_span);
     for (float &v : luma) {
         v = std::clamp((v - p_lo) * inv_span, 0.0f, 1.0f);
     }
@@ -139,7 +148,8 @@ void normalize_contrast(std::vector<float> &luma) {
 
 } // namespace
 
-std::vector<uint32_t> normal_map_from(std::span<const uint32_t> texels, const HeightMap &map, float strength) {
+std::vector<uint32_t> normal_map_from(std::span<const uint32_t> texels, const HeightMap &map, float strength,
+                                      const MaterialAdjust &adjust) {
     const size_t count = size_t(map.width) * map.height;
     if (count == 0 || texels.size() < count) {
         return {};
@@ -154,7 +164,7 @@ std::vector<uint32_t> normal_map_from(std::span<const uint32_t> texels, const He
 
     // High-frequency micro-grain energy (smoothed |luma - blur1(luma)|) for roughness derivation
     blur_into(luma, scratch, mid, map, 1);
-    bilateral_into(luma, clean, map, 0.24f);
+    bilateral_into(luma, clean, map, 0.18f);
     for (size_t i = 0; i < count; i++) {
         luma[i] = std::abs(luma[i] - mid[i]);
     }
@@ -170,10 +180,26 @@ std::vector<uint32_t> normal_map_from(std::span<const uint32_t> texels, const He
     blur_into(broad, scratch, broad, map, 4);
     blur_into(broad, scratch, base_low, map, 8);
 
-    // Detrended band-pass height in-place into mid: emphasizes 2-6 px masonry/stone relief while suppressing
-    // both 1 px palette grit and broad dark albedo stains that would otherwise read as deep craters.
+    // Detrended band-pass height in-place into mid, plus recessed-seam chamfering so dark plank joints, cracks,
+    // knotholes, and stone mortar lines roll smoothly over 3-4 texels instead of cancelling out under mipmapping.
+    const float carve = std::clamp(adjust.seam_carve, 0.0f, 2.0f);
+    std::vector<float> seam_buf, bevel_buf;
+    if (carve > 0.0f) {
+        seam_buf.resize(count);
+        bevel_buf.resize(count);
+        for (size_t i = 0; i < count; i++) {
+            float s = std::max(0.0f, broad[i] - clean[i]);
+            seam_buf[i] = s * std::pow(s, 0.15f);
+        }
+        blur_into(seam_buf, scratch, bevel_buf, map, 1);
+        blur_into(bevel_buf, scratch, bevel_buf, map, 2);
+    }
     for (size_t i = 0; i < count; i++) {
-        mid[i] = 0.30f * clean[i] + 0.50f * mid[i] + 0.20f * broad[i] - 0.70f * base_low[i];
+        float h_val = 0.48f * clean[i] + 0.37f * mid[i] + 0.15f * broad[i] - 0.65f * base_low[i];
+        if (carve > 0.0f) {
+            h_val -= carve * (0.95f * seam_buf[i] + 0.75f * bevel_buf[i]);
+        }
+        mid[i] = h_val;
     }
 
     Reader h(mid, map);
@@ -191,11 +217,11 @@ std::vector<uint32_t> normal_map_from(std::span<const uint32_t> texels, const He
 
             // Soft-knee saturation calibrated for normalized [0, 1] heights so 100% strength sits in a clean
             // relief range without collapsing isolated spikes into harsh pits
-            float sx = -du * strength * 0.72f;
-            float sy = -dv * strength * 0.72f;
+            float sx = -du * strength * 0.84f;
+            float sy = -dv * strength * 0.84f;
             float smag = std::sqrt(sx * sx + sy * sy);
             if (smag > 0.0f) {
-                float soft = smag / (1.0f + 0.30f * smag);
+                float soft = smag / (1.0f + 0.28f * smag);
                 float ratio = soft / smag;
                 sx *= ratio;
                 sy *= ratio;
@@ -212,6 +238,9 @@ std::vector<uint32_t> normal_map_from(std::span<const uint32_t> texels, const He
             float roughness =
                 std::clamp(0.62f - 0.55f * cavity + 1.15f * grain + 0.18f * std::min(slope, 1.0f) + 0.16f * chroma,
                            0.18f, 0.98f);
+            if (adjust.roughness_bias != 0.0f) {
+                roughness = std::clamp(roughness + adjust.roughness_bias, 0.06f, 0.99f);
+            }
 
             // Specular reflectance (0.5 ~= standard dielectric F0 0.04): occluded in crevices, slightly lifted on
             // raised neutral ridges, subdued on saturated matte materials.
@@ -219,11 +248,156 @@ std::vector<uint32_t> normal_map_from(std::span<const uint32_t> texels, const He
             float neutral = 1.0f - 0.50f * chroma;
             float luma_lift = 0.85f + 0.30f * tex_luma;
             float specular = std::clamp(0.50f * cavity_occ * neutral * luma_lift, 0.04f, 1.0f);
+            if (adjust.specular_scale != 1.0f) {
+                specular = std::clamp(specular * adjust.specular_scale, 0.0f, 1.0f);
+            }
 
             out[idx] = encode(sx, sy, roughness, specular);
         }
     }
     return out;
+}
+
+std::vector<uint32_t> normal_map_from_masked(std::span<const uint32_t> texels, std::span<const uint8_t> metal_mask,
+                                             const HeightMap &map, float strength, const MaterialAdjust &adjust) {
+    const size_t count = size_t(map.width) * map.height;
+    if (count == 0 || texels.size() < count || metal_mask.size() < count) {
+        return {};
+    }
+
+    // Separate histograms for dielectric (mask < 128) and metallic (mask >= 128) regions so dark iron detail
+    // (painted rivets, hammered pitting, worn strap edges) is not crushed by brighter wood/stone/leather.
+    std::vector<float> raw_luma(count);
+    uint32_t hist_d[256] = {}, hist_m[256] = {};
+    size_t count_d = 0, count_m = 0;
+    for (size_t i = 0; i < count; i++) {
+        float v = brightness(texels[i]);
+        raw_luma[i] = v;
+        int bin = std::clamp(int(std::lround(v * 255.0f)), 0, 255);
+        if (metal_mask[i] >= 128u) {
+            hist_m[bin]++;
+            count_m++;
+        } else {
+            hist_d[bin]++;
+            count_d++;
+        }
+    }
+    float d_lo = 0.0f, d_inv = 1.0f, m_lo = 0.0f, m_inv = 1.0f;
+    histogram_range(hist_d, count_d, 0.22f, d_lo, d_inv);
+    histogram_range(hist_m, count_m, 0.10f, m_lo, m_inv);
+
+    // Build region-isolated luma buffers (neutral fill outside each region prevents cross-boundary filter bleed)
+    std::vector<float> d_luma(count), m_luma(count);
+    for (size_t i = 0; i < count; i++) {
+        float m = float(metal_mask[i]) / 255.0f;
+        float dn = std::clamp((raw_luma[i] - d_lo) * d_inv, 0.0f, 1.0f);
+        float mn = std::clamp((raw_luma[i] - m_lo) * m_inv, 0.0f, 1.0f);
+        d_luma[i] = dn * (1.0f - m) + 0.50f * m;
+        m_luma[i] = mn * m + 0.45f * (1.0f - m);
+    }
+
+    std::vector<float> scratch(count), d_clean(count), d_mid(count), d_broad(count), d_base(count);
+    std::vector<float> d_grain(count);
+
+    // Dielectric branch: tighter bilateral range and higher crisp-detail weight so fine wood grain, stave seams, and
+    // stone pores keep sharp diffuse normal relief without amplifying broad painted stains.
+    blur_into(d_luma, scratch, d_mid, map, 1);
+    bilateral_into(d_luma, d_clean, map, 0.17f);
+    for (size_t i = 0; i < count; i++) {
+        d_grain[i] = std::abs(d_luma[i] - d_mid[i]);
+    }
+    blur_into(d_grain, scratch, d_grain, map, 1);
+    blur_into(d_clean, scratch, d_mid, map, 1);
+    blur_into(d_mid, scratch, d_broad, map, 2);
+    blur_into(d_broad, scratch, d_broad, map, 4);
+    blur_into(d_broad, scratch, d_base, map, 8);
+
+    // Metallic branch: lighter smoothing so authentic irregular rivets, hammer marks, and rust pits stay crisp
+    std::vector<float> m_clean(count), m_mid(count), m_broad(count), m_grain(count);
+    blur_into(m_luma, scratch, m_mid, map, 1);
+    bilateral_into(m_luma, m_clean, map, 0.28f);
+    for (size_t i = 0; i < count; i++) {
+        m_grain[i] = std::abs(m_luma[i] - m_mid[i]);
+    }
+    blur_into(m_grain, scratch, m_grain, map, 1);
+    blur_into(m_clean, scratch, m_mid, map, 1);
+    blur_into(m_mid, scratch, m_broad, map, 3);
+
+    // Combined height field: dielectric relief + proud metal step (+0.50 * m) + texture-derived rough metal relief
+    std::vector<float> height(count);
+    for (size_t i = 0; i < count; i++) {
+        float m = float(metal_mask[i]) / 255.0f;
+        float hd = 0.50f * d_clean[i] + 0.35f * d_mid[i] + 0.15f * d_broad[i] - 0.65f * d_base[i];
+        float hm = 0.50f + 0.58f * m_clean[i] + 0.42f * m_mid[i] - 0.35f * m_broad[i];
+        height[i] = hd * (1.0f - m) + hm * m;
+    }
+
+    Reader h(height, map);
+    std::vector<uint32_t> out(count);
+    for (int y = 0; y < int(map.height); y++) {
+        for (int x = 0; x < int(map.width); x++) {
+            const size_t idx = size_t(y) * map.width + size_t(x);
+            float du = (3.0f * (h.at(x + 1, y - 1) - h.at(x - 1, y - 1)) +
+                        10.0f * (h.at(x + 1, y) - h.at(x - 1, y)) +
+                        3.0f * (h.at(x + 1, y + 1) - h.at(x - 1, y + 1))) / 32.0f;
+            float dv = (3.0f * (h.at(x - 1, y + 1) - h.at(x - 1, y - 1)) +
+                        10.0f * (h.at(x, y + 1) - h.at(x, y - 1)) +
+                        3.0f * (h.at(x + 1, y + 1) - h.at(x + 1, y - 1))) / 32.0f;
+
+            float m = float(metal_mask[idx]) / 255.0f;
+            float slope_gain = 0.88f * (1.0f - m) + 0.78f * m;
+            float sx = -du * strength * slope_gain;
+            float sy = -dv * strength * slope_gain;
+            float smag = std::sqrt(sx * sx + sy * sy);
+            if (smag > 0.0f) {
+                float soft = smag / (1.0f + 0.28f * smag);
+                float ratio = soft / smag;
+                sx *= ratio;
+                sy *= ratio;
+            }
+
+            float slope = std::sqrt(du * du + dv * dv);
+            float chroma = colour_chroma(texels[idx]);
+
+            // Dielectric: weathered wood/stone/leather (satin raised fibers ~0.50..0.66, matte recessed seams ~0.85..0.96)
+            float d_cav = d_clean[idx] - d_broad[idx];
+            float r_d = std::clamp(0.58f - 0.48f * d_cav + 1.05f * d_grain[idx] + 0.16f * std::min(slope, 1.0f) +
+                                       0.12f * chroma,
+                                   0.24f, 0.96f);
+
+            // Metallic: old, rough forged iron (matte pitted/rusted crevices ~0.62..0.72, worn hammer ridges & painted
+            // rivets ~0.34..0.44 — grounded dark wrought iron rather than clean polished chrome)
+            float r_m = std::clamp(0.52f - 0.28f * (m_clean[idx] - 0.45f) + 0.42f * m_grain[idx] +
+                                       0.12f * std::min(slope, 1.0f),
+                                   0.32f, 0.74f);
+
+            float roughness = r_d * (1.0f - m) + r_m * m;
+            if (adjust.roughness_bias != 0.0f) {
+                roughness = std::clamp(roughness + adjust.roughness_bias, 0.06f, 0.99f);
+            }
+            out[idx] = encode(sx, sy, roughness, m);
+        }
+    }
+    return out;
+}
+
+void normal_map_apply_adjust(std::span<uint32_t> packed, const MaterialAdjust &adjust, bool alpha_is_metallic) {
+    if (adjust.roughness_bias == 0.0f && (alpha_is_metallic || adjust.specular_scale == 1.0f)) {
+        return;
+    }
+    for (uint32_t &c : packed) {
+        uint32_t r = (c >> 16) & 0xFFu;
+        uint32_t a = (c >> 24) & 0xFFu;
+        if (adjust.roughness_bias != 0.0f) {
+            float rf = std::clamp(float(r) / 255.0f + adjust.roughness_bias, 0.06f, 0.99f);
+            r = uint32_t(std::clamp(std::lround(rf * 255.0f), 0L, 255L));
+        }
+        if (!alpha_is_metallic && adjust.specular_scale != 1.0f) {
+            float af = std::clamp(float(a) / 255.0f * adjust.specular_scale, 0.0f, 1.0f);
+            a = uint32_t(std::clamp(std::lround(af * 255.0f), 0L, 255L));
+        }
+        c = (c & 0x0000FFFFu) | (r << 16) | (a << 24);
+    }
 }
 
 std::vector<uint32_t> normal_map_halved(std::span<const uint32_t> normals, uint32_t width, uint32_t height) {

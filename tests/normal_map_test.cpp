@@ -146,7 +146,49 @@ int main() {
     CHECK(rough(down[0]) > 140);
     CHECK(spec(down[0]) == 140);
 
+    // MaterialAdjust shifts roughness and scales specular (preserving alpha when alpha_is_metallic)
+    const scn::MaterialAdjust wet = {-0.25f, 1.30f};
+    auto wet_grey = scn::normal_map_from(std::vector<uint32_t>(64, grey(90)), wrapped, 4.0f, wet);
+    CHECK(wet_grey.size() == 64);
+    CHECK(rough(wet_grey[0]) + 40 < rough(flat_grey[0]));
+    CHECK(spec(wet_grey[0]) > spec(flat_grey[0]) + 20);
+
+    std::vector<uint32_t> sidecar = {packed_mat(128, 128, 150, 200)};
+    scn::normal_map_apply_adjust(sidecar, {-0.20f, 0.50f}, true);
+    CHECK(rough(sidecar[0]) < 110);
+    CHECK(spec(sidecar[0]) == 200); // metallic alpha untouched when alpha_is_metallic == true
+    scn::normal_map_apply_adjust(sidecar, {0.0f, 0.50f}, false);
+    CHECK(spec(sidecar[0]) == 100);
+
+    // Mask-guided region-isolated derivation: dark iron strap over lighter wood protrudes (no brightness inversion)
+    // and extracts internal rivet relief + aged forged-iron roughness inside the metal region
+    std::vector<uint32_t> wood_iron(16 * 16, rgba(130, 95, 65));
+    std::vector<uint8_t> iron_mask(16 * 16, 0);
+    for (uint32_t y = 5; y <= 10; y++) {
+        for (uint32_t x = 0; x < 16; x++) {
+            wood_iron[y * 16 + x] = rgba(30, 30, 32); // dark iron strap (darker than wood)
+            iron_mask[y * 16 + x] = 255;
+        }
+    }
+    // Bright painted rivet dot centered at (8, 7..8) inside the dark iron strap
+    wood_iron[7 * 16 + 8] = rgba(58, 58, 60);
+    wood_iron[8 * 16 + 8] = rgba(58, 58, 60);
+    auto masked = scn::normal_map_from_masked(wood_iron, iron_mask, wrapped16, 4.0f);
+    CHECK(masked.size() == 256);
+    // Top edge of protruding strap (y=5) leans upward (ny < 0); bottom edge (y=10) leans downward (ny > 0)
+    CHECK(ny(masked[5 * 16 + 2]) < -15);
+    CHECK(ny(masked[10 * 16 + 2]) > 15);
+    // Rivet at x=8 raises left slope (x=7: nx < 0) and right slope (x=9: nx > 0)
+    CHECK(nx(masked[7 * 16 + 7]) < -5);
+    CHECK(nx(masked[7 * 16 + 9]) > 5);
+    // Metallic alpha preserved, and iron roughness is smoother than wood while staying rough/aged (not chrome)
+    CHECK(spec(masked[7 * 16 + 2]) == 255);
+    CHECK(spec(masked[1 * 16 + 2]) == 0);
+    CHECK(rough(masked[7 * 16 + 2]) >= 80 && rough(masked[7 * 16 + 2]) <= 185);
+    CHECK(rough(masked[7 * 16 + 8]) < rough(masked[7 * 16 + 2])); // rivet top worn slightly smoother than flat iron
+
     CHECK(scn::normal_map_from(std::vector<uint32_t>(10), wrapped, 4.0f).empty());
+    CHECK(scn::normal_map_from_masked(std::vector<uint32_t>(10), iron_mask, wrapped16, 4.0f).empty());
     CHECK(scn::normal_map_halved({}, 0, 0).empty());
     return failures ? 1 : 0;
 }
