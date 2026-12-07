@@ -248,7 +248,6 @@ add_library(kf4_port STATIC
     port/platform/update_notice.c
     ${CMAKE_BINARY_DIR}/version.c
     port/overlay/live_settings.c
-    third_party/cjson/cJSON.c
     port/sdk/sif.c
     port/sdk/stubs.c
     port/sdk/game_stubs.c
@@ -263,7 +262,9 @@ add_library(kf4_port STATIC
     port/audio/modhsyn.c
     port/audio/sdrdrv.c)
 target_include_directories(kf4_port PUBLIC port/include modding/include)
-target_include_directories(kf4_port PRIVATE third_party/cjson)
+add_library(kf4_cjson STATIC third_party/cjson/cJSON.c)
+target_include_directories(kf4_cjson PUBLIC third_party/cjson)
+target_link_libraries(kf4_port PRIVATE kf4_cjson)
 include(cmake/libchdr.cmake) # CHD disc images (port/platform/disc_image.c)
 kf4_add_libchdr(${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(kf4_port PRIVATE kf4_chdr)
@@ -548,7 +549,7 @@ if(KF4_USE_PARALLEL_GS AND EXISTS ${CMAKE_SOURCE_DIR}/third_party/parallel-gs/Gr
     endif()
     target_include_directories(kf4_pc PRIVATE ${KF4_SHADERS_DIR})
     target_include_directories(kf4_scene PRIVATE ${KF4_SHADERS_DIR})
-    target_link_libraries(kf4_scene PRIVATE parallel-gs kf4_pc kf4_pc_gif kf4_pc_textures kf4_profile)
+    target_link_libraries(kf4_scene PRIVATE parallel-gs kf4_pc kf4_pc_gif kf4_pc_textures kf4_profile kf4_cjson)
     target_compile_options(kf4_scene PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
     set_target_properties(kf4_scene PROPERTIES CXX_STANDARD 20)
     target_link_libraries(kf4_port PUBLIC kf4_scene)
@@ -1495,6 +1496,19 @@ if(NOT MSVC)
 endif()
 if(KF4_TESTS)
     add_test(NAME normal_map COMMAND normal_map_test)
+endif()
+
+# Texture-fingerprint material overrides, sidecar PNGs, and dumper (port/gs/scene/material_overrides.h)
+add_executable(material_overrides_test tests/material_overrides_test.cpp port/gs/scene/material_overrides.cpp
+               port/gs/scene/normal_map.cpp)
+target_include_directories(material_overrides_test PRIVATE port/gs/scene)
+target_link_libraries(material_overrides_test PRIVATE kf4_cjson kf4_chdr)
+set_target_properties(material_overrides_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+if(NOT MSVC)
+    target_compile_options(material_overrides_test PRIVATE -Wall -Wextra -Wshadow)
+endif()
+if(KF4_TESTS)
+    add_test(NAME material_overrides COMMAND material_overrides_test)
 endif()
 
 # The scene renderer's texture-image VRAM cap (port/gs/scene/scn_texture_budget.h)
