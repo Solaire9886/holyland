@@ -157,10 +157,7 @@ void main() {
             v_stq = c.st.xyz;
             v_color = vec4(rgba);
 #ifdef SCN_BUMP
-            v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
-            v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
-            v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
-            v_bump_lcol = vec4(0.0);
+            bump_vertex_neutral();
 #endif
         }
         vec4 fog = draws[record].fog;
@@ -202,10 +199,7 @@ void main() {
     if (!sphere) {
         bump_vertex_280(slot, record, rgba, c.q * f, moving);
     } else {
-        v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
-        v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
-        v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
-        v_bump_lcol = vec4(0.0);
+        bump_vertex_neutral();
     }
 #endif
 }
@@ -301,10 +295,7 @@ void main() {
             float a1 = min(vu_add(vu_mul(qf(one, 3u).w, d.scale.w), d.bias.w), 255.0);
             v_color = vec4(255.0, 255.0, 255.0, float(uint(ftoi(a1)) & 0xFFu));
 #ifdef SCN_BUMP
-            v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
-            v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
-            v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
-            v_bump_lcol = vec4(0.0);
+            bump_vertex_neutral();
 #endif
         }
         v_fog = d.fog.z + d.fog.w * qn; // (the fragment stage clamps it to 0..255)
@@ -368,10 +359,7 @@ void main() {
     if (!sphere) {
         bump_vertex_280(slot, instance & 0x0FFFFFFFu, rgba, q * f, (d.info.y & ND_C_MOVING) != 0);
     } else {
-        v_bump_pos = vec4(0.0, 0.0, 1.0, 1.0);
-        v_bump_nrm = vec4(0.0, 0.0, -1.0, 0.0);
-        v_bump_light = vec4(0.0, 0.0, -1.0, 0.0);
-        v_bump_lcol = vec4(0.0);
+        bump_vertex_neutral();
     }
 #endif
 }

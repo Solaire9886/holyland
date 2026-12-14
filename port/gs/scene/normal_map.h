@@ -25,7 +25,7 @@ struct HeightMap {
 struct MaterialAdjust {
     float roughness_bias = 0.0f; // additive shift to perceptual roughness (clamped to [0.06, 0.99])
     float specular_scale = 1.0f; // multiplier on dielectric specular reflectance (ignored when alpha is metallic)
-    float seam_carve = 0.35f;    // recessed crack/plank-joint chamfer weight (0 = none, 1 = deep beveled planks)
+    float seam_carve = 0.0f;     // recessed crack/plank-joint chamfer weight (0 = none, 1 = deep beveled planks)
 };
 
 // The packed material map (Nx, Ny, roughness, specular) of width * height texels. strength: the height of white over

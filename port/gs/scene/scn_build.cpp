@@ -4039,7 +4039,8 @@ private:
             return false;
         }
         const BlendChoice blend = choose_blend(b.state.alpha, bits(b.state.prim, 6, 1) != 0);
-        return !(blend.enable && blend.dst == VK_BLEND_FACTOR_ONE);
+        // Exclude additive glows and non-depth-writing blended overlays (translucent foliage, glass, mist, water)
+        return !(blend.enable && (blend.dst == VK_BLEND_FACTOR_ONE || !zwrite));
     }
 
     BoundTexture bind_texture(const DrawState &s, uint32_t cols, uint32_t rows, bool wants_normals = false) {
@@ -4216,7 +4217,8 @@ private:
                     ImageCreateInfo::immutable_2d_image(d.width_px, d.height_px, VK_FORMAT_R8G8B8A8_UNORM);
                 uint64_t normals_bytes = 0;
                 t.normals = normal_image(std::span(colours).first(size_t(info.width) * info.height), info,
-                                         uint32_t(bits(s.clamp, 0, 4)), t.material, normals_bytes);
+                                         uint32_t(bits(s.clamp, 0, 4)), bits(s.tex0, 34, 1) != 0, t.material,
+                                         normals_bytes);
                 t.normals_tried = true;
                 if (normals_bytes > 0) {
                     t.image_bytes += normals_bytes;
@@ -4277,7 +4279,7 @@ private:
         if (wants_normals && finer == 1) {
             uint64_t normals_bytes = 0;
             normals = normal_image(std::span(colours).first(size_t(info.width) * info.height), info,
-                                   uint32_t(bits(s.clamp, 0, 4)), mat_params, normals_bytes);
+                                   uint32_t(bits(s.clamp, 0, 4)), bits(s.tex0, 34, 1) != 0, mat_params, normals_bytes);
             normals_tried = true;
             bytes += normals_bytes;
         }
@@ -4311,14 +4313,15 @@ private:
     }
 
     // A texture's packed material map (normal_map.h / material_overrides.h); authored sidecars may be 1x, 2x, or 4x
-    // the colour image's resolution; wrap: CLAMP's WMS and WMT
-    ImageHandle normal_image(std::span<const uint32_t> texels, ImageCreateInfo info, uint32_t wrap,
+    // the colour image's resolution; wrap: CLAMP's WMS and WMT; tcc: TEX0.TCC (texture alpha used)
+    ImageHandle normal_image(std::span<const uint32_t> texels, ImageCreateInfo info, uint32_t wrap, bool tcc,
                              MaterialShaderParams &out_params, uint64_t &out_bytes) {
         out_params = {};
         out_bytes = 0;
         HeightMap map = {info.width, info.height, (wrap & 3) == 0 ? Edge::wrap : Edge::clamp,
                          (wrap >> 2) == 0 ? Edge::wrap : Edge::clamp};
-        ResolvedMaterial mat = material_overrides_.resolve(texels, map, 4.0f /* strength 1: the shader scales it */);
+        ResolvedMaterial mat =
+            material_overrides_.resolve(texels, map, 4.0f /* strength 1: the shader scales it */, tcc);
         out_params = mat.params;
         if (mat.skipped || mat.texels.empty() || mat.width == 0 || mat.height == 0) {
             return {};
@@ -5546,14 +5549,16 @@ private:
             const bool bump_prog =
                 b.nb.program == NativeProgram::vu1_000 ||
                 (b.nb.program == NativeProgram::vu1_280 && ((b.nb.instance >> 29) & 1u) == 0u);
-            const bool additive = m.blend.enable && m.blend.dst == VK_BLEND_FACTOR_ONE;
-            if (bump_prog && !additive && m.ztest && !dest && b.texture.src == SRC_SAMPLED && b.texture.normals) {
+            const bool skip_blend =
+                m.blend.enable && (m.blend.dst == VK_BLEND_FACTOR_ONE || bits(b.state.zbuf, 32, 1) != 0);
+            if (bump_prog && !skip_blend && m.ztest && !dest && b.texture.src == SRC_SAMPLED && b.texture.normals) {
                 m.normals = b.texture.normals;
-                // (scn_bump.h: bits 0-15 strength in 256ths, bits 16-23 uniform metallic, bit 24 alpha_is_metallic,
-                // bit 25 bump active, bits 26-28 diagnostic view 0..6, bit 29 shading light)
+                // (scn_bump.h: bits 0-11 strength in 256ths, bits 12-15 material profile, bits 16-23 uniform metallic,
+                // bit 24 alpha_is_metallic, bit 25 bump active, bits 26-28 diagnostic view 0..7, bit 29 shading light)
                 const int strength =
-                    std::clamp((normals_percent * int(b.texture.material.strength_scale_256) + 50) / 100, 0, 65535);
-                push.dest_offset[1] = strength | (int(b.texture.material.metallic) << 16) |
+                    std::clamp((normals_percent * int(b.texture.material.strength_scale_256) + 50) / 100, 0, 4095);
+                push.dest_offset[1] = strength | ((int(b.texture.material.profile) & 0xF) << 12) |
+                                      (int(b.texture.material.metallic) << 16) |
                                       (b.texture.material.alpha_is_metallic ? 1 << 24 : 0) | (1 << 25) |
                                       ((normals_show_ & 7) << 26) | (port_normal_maps_shading() ? 1 << 29 : 0);
                 counts_.bumped_draws++;
@@ -5561,7 +5566,7 @@ private:
                 counts_.unbumped_world_draws++;
                 counts_.unbumped_programs |= 1u << uint32_t(b.nb.program);
             }
-            if ((counts_.bumped_draws + counts_.unbumped_world_draws) % 100000 == 0) {
+            if (normals_show_ != 0 && (counts_.bumped_draws + counts_.unbumped_world_draws) % 100000 == 0) {
                 fprintf(stderr, "[scn normals] world batches: %llu with, %llu without (programs seen without: %#x)\n",
                         (unsigned long long)counts_.bumped_draws, (unsigned long long)counts_.unbumped_world_draws,
                         counts_.unbumped_programs);
@@ -5926,7 +5931,8 @@ private:
     Drawer drawer_;
     TextureStore store_;
     MaterialOverrideStore material_overrides_;
-    // (KF4_SCN_NORMALS_SHOW=1..6: 1 light source, 2 normals, 3 roughness, 4 specular, 5 specular light, 6 metallic)
+    // (KF4_SCN_NORMALS_SHOW=1..7: 1 light source, 2 normals, 3 roughness, 4 specular, 5 specular light, 6 metallic,
+    // 7 vertex colour + lighting)
     const int normals_show_ = getenv("KF4_SCN_NORMALS_SHOW") ? std::clamp(atoi(getenv("KF4_SCN_NORMALS_SHOW")), 0, 7) : 0;
     Scene scene_;
     // (KF4_SCN_BETWEEN_BOUND) the frame's scene kept for its pictures between's bound

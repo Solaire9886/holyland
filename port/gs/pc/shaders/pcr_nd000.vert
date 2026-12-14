@@ -168,7 +168,7 @@ void main() {
             whole_position(cw, w0, w1, w2, info.yz, far);
             float q = 1.0 / cw.w;
 #ifdef SCN_BUMP
-            bump_vertex(at, record, rgba, q, true);
+            bump_vertex(at, gouraud ? at : kick, record, rgba, q, true);
 #endif
             v_color = vec4(rgba) * q;
             v_color_q = q;
@@ -205,7 +205,7 @@ void main() {
     v_fog = c.st.w;
     v_rect = uvec2(PCR_NO_RECT);
 #ifdef SCN_BUMP
-    bump_vertex(at, record, rgba, c.q * f, moving);
+    bump_vertex(at, gouraud ? at : kick, record, rgba, c.q * f, moving);
 #endif
 #ifdef PCR_EXACT_Z
     // (the triangle's plane worked out by its provoking vertex, from the placed corners: pcr_exact_z.h)

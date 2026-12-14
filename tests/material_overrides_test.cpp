@@ -60,12 +60,21 @@ int main() {
     CHECK(!scn::material_fingerprint_parse("short", parsed));
     CHECK(!scn::material_fingerprint_parse("zzzzzzzzzzzzzzzz", parsed));
 
-    // 2. Named presets
+    // 2. Named presets and shading profiles
     scn::MaterialRule r;
-    CHECK(scn::material_preset_apply("metal", r) && r.metallic > 0.7f && !r.skip);
+    CHECK(scn::material_preset_apply("metal", r) && r.metallic > 0.7f && r.profile == scn::MaterialProfile::metal && !r.skip);
+    CHECK(scn::material_preset_apply("rusted_iron", r) && r.profile == scn::MaterialProfile::metal && !r.skip);
     CHECK(scn::material_preset_apply("emissive", r) && r.skip);
-    CHECK(scn::material_preset_apply("wet_stone", r) && r.adjust.roughness_bias < -0.2f && !r.skip);
+    CHECK(scn::material_preset_apply("wet_stone", r) && r.adjust.roughness_bias < -0.2f &&
+          r.profile == scn::MaterialProfile::wet_stone && !r.skip);
+    CHECK(scn::material_preset_apply("wood", r) && r.profile == scn::MaterialProfile::wood);
+    CHECK(scn::material_preset_apply("dirt", r) && r.profile == scn::MaterialProfile::dirt && r.adjust.specular_scale == 0.0f);
+    CHECK(scn::material_preset_apply("scales", r) && r.profile == scn::MaterialProfile::scales);
     CHECK(!scn::material_preset_apply("nonexistent_preset", r));
+    scn::MaterialProfile prof = scn::MaterialProfile::dry_stone;
+    CHECK(scn::material_profile_parse("wet_stone", prof) && prof == scn::MaterialProfile::wet_stone);
+    CHECK(scn::material_profile_parse("leather", prof) && prof == scn::MaterialProfile::scales);
+    CHECK(!scn::material_profile_parse("invalid_profile", prof));
 
     // Temp workspace
     fs::path tmp = fs::temp_directory_path() / "kf4_material_overrides_test";
@@ -182,6 +191,28 @@ int main() {
     // Invalid sidecar scale gracefully falls back to 1x procedural
     auto res_bad = store.resolve(badscale_tex, map8, 4.0f);
     CHECK(!res_bad.skipped && res_bad.width == 8 && res_bad.height == 8);
+
+    // Alpha-cutout foliage card (un-overridden) is skipped when skip_unoverridden_cutout is set, while an explicit
+    // override on a cutout texture (e.g. iron grate) is preserved
+    std::vector<uint32_t> foliage_tex(64, rgba(40, 120, 45, 0x80));
+    std::vector<uint32_t> grate_tex(64, rgba(70, 72, 75, 0x80));
+    for (size_t i = 0; i < 32; i++) {
+        foliage_tex[i] = rgba(0, 0, 0, 0x00);
+        grate_tex[i] = rgba(0, 0, 0, 0x00);
+    }
+    auto res_foliage_skip = empty_store.resolve(foliage_tex, map8, 4.0f, true);
+    CHECK(res_foliage_skip.skipped && res_foliage_skip.texels.empty());
+    auto res_foliage_dump = store.resolve(foliage_tex, map8, 4.0f, true);
+    std::string h_foliage = scn::material_fingerprint_hex(scn::material_fingerprint(foliage_tex, 8, 8));
+    CHECK(res_foliage_dump.skipped && fs::exists(dump_dir / (h_foliage + ".png")) &&
+          !fs::exists(dump_dir / (h_foliage + "_mat.png")));
+
+    std::string h_grate = scn::material_fingerprint_hex(scn::material_fingerprint(grate_tex, 8, 8));
+    write_text(mat_dir / "materials.json", "{\"" + h_grate + "\": {\"preset\": \"metal\"}}");
+    scn::MaterialOverrideStore grate_store;
+    grate_store.configure(mat_dir.string(), "");
+    auto res_grate = grate_store.resolve(grate_tex, map8, 4.0f, true);
+    CHECK(res_grate.overridden && !res_grate.skipped && res_grate.params.metallic > 200);
 
     fs::remove_all(tmp, ec);
     return failures ? 1 : 0;

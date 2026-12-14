@@ -159,6 +159,15 @@ void parse_rule_object(const cJSON *obj, MaterialRule &rule, const char *hash_la
             fprintf(stderr, "[scn materials] %s: unknown preset '%s'\n", hash_label, preset->valuestring);
         }
     }
+    const cJSON *prof = cJSON_GetObjectItemCaseSensitive(obj, "profile");
+    if (cJSON_IsString(prof) && prof->valuestring) {
+        MaterialProfile parsed = MaterialProfile::dry_stone;
+        if (material_profile_parse(prof->valuestring, parsed)) {
+            rule.profile = parsed;
+        } else {
+            fprintf(stderr, "[scn materials] %s: unknown profile '%s'\n", hash_label, prof->valuestring);
+        }
+    }
     const cJSON *rb = cJSON_GetObjectItemCaseSensitive(obj, "roughness_bias");
     if (cJSON_IsNumber(rb)) {
         rule.adjust.roughness_bias = std::clamp(float(rb->valuedouble), -1.0f, 1.0f);
@@ -189,6 +198,23 @@ void parse_rule_object(const cJSON *obj, MaterialRule &rule, const char *hash_la
     if (cJSON_IsBool(sk)) {
         rule.skip = cJSON_IsTrue(sk);
     }
+}
+
+bool has_alpha_cutout(std::span<const uint32_t> texels, uint32_t width, uint32_t height) {
+    const size_t count = size_t(width) * height;
+    if (count == 0 || texels.size() < count) {
+        return false;
+    }
+    size_t transparent = 0;
+    const size_t threshold = (count * 3u + 99u) / 100u; // >= 3% transparent/cutout texels
+    for (size_t i = 0; i < count; i++) {
+        if (((texels[i] >> 24) & 0xFFu) < 0x40u) {
+            if (++transparent >= threshold) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 std::string &materials_dir_storage() {
@@ -251,31 +277,67 @@ bool material_fingerprint_parse(std::string_view hex, uint64_t &out) {
     return true;
 }
 
-bool material_preset_apply(std::string_view name, MaterialRule &rule) {
-    if (name == "default") {
-        rule = {};
-        return true;
-    }
-    if (name == "dirt") {
-        rule = {{0.18f, 0.55f, 0.20f}, 0.85f, 0.0f, false, false};
-        return true;
-    }
-    if (name == "stone") {
-        rule = {{0.04f, 0.85f, 0.65f}, 1.0f, 0.0f, false, false};
+bool material_profile_parse(std::string_view name, MaterialProfile &out) {
+    if (name == "dry_stone" || name == "stone" || name == "default") {
+        out = MaterialProfile::dry_stone;
         return true;
     }
     if (name == "wet_stone") {
-        rule = {{-0.28f, 1.35f, 0.65f}, 1.05f, 0.0f, false, false};
+        out = MaterialProfile::wet_stone;
         return true;
     }
     if (name == "wood") {
-        // Tactile weathered timber: deep chamfered plank joints & crisp wood grain via color-preserving diffuse relief,
-        // with restrained dielectric specular so dark brown wood keeps its warmth instead of washing out to grey
-        rule = {{-0.08f, 0.60f, 1.05f}, 1.30f, 0.0f, false, false};
+        out = MaterialProfile::wood;
+        return true;
+    }
+    if (name == "metal" || name == "rusted_iron") {
+        out = MaterialProfile::metal;
+        return true;
+    }
+    if (name == "dirt" || name == "cloth" || name == "matte") {
+        out = MaterialProfile::dirt;
+        return true;
+    }
+    if (name == "scales" || name == "leather") {
+        out = MaterialProfile::scales;
+        return true;
+    }
+    return false;
+}
+
+bool material_preset_apply(std::string_view name, MaterialRule &rule) {
+    if (name == "default" || name == "dry_stone") {
+        rule = {};
+        return true;
+    }
+    if (name == "dirt" || name == "cloth") {
+        rule = {{0.16f, 0.0f, 0.0f}, 0.75f, 0.0f, false, false, MaterialProfile::dirt};
+        return true;
+    }
+    if (name == "stone") {
+        rule = {{0.04f, 0.85f, 0.45f}, 1.0f, 0.0f, false, false, MaterialProfile::dry_stone};
+        return true;
+    }
+    if (name == "wet_stone") {
+        rule = {{-0.24f, 1.25f, 0.45f}, 1.0f, 0.0f, false, false, MaterialProfile::wet_stone};
+        return true;
+    }
+    if (name == "wood") {
+        // Tactile weathered timber: chamfered plank joints & elongated fiber grain with warm albedo-tinted satin sheen
+        rule = {{-0.06f, 0.70f, 0.85f}, 1.15f, 0.0f, false, false, MaterialProfile::wood};
         return true;
     }
     if (name == "metal") {
-        rule = {{-0.22f, 1.0f, 0.35f}, 0.90f, 0.85f, false, false};
+        rule = {{-0.26f, 1.0f, 0.20f}, 0.90f, 0.88f, false, false, MaterialProfile::metal};
+        return true;
+    }
+    if (name == "rusted_iron") {
+        // Weathered dark iron & dry oxide rust: conductor sheen on metallic parts, dead-matte Oren-Nayar on rust
+        rule = {{-0.12f, 0.85f, 0.25f}, 0.95f, 0.55f, false, false, MaterialProfile::metal};
+        return true;
+    }
+    if (name == "scales" || name == "leather") {
+        rule = {{-0.16f, 0.95f, 0.35f}, 1.20f, 0.0f, false, false, MaterialProfile::scales};
         return true;
     }
     if (name == "emissive") {
@@ -609,7 +671,7 @@ void MaterialOverrideStore::dump_texture(uint64_t hash, std::span<const uint32_t
 }
 
 ResolvedMaterial MaterialOverrideStore::resolve(std::span<const uint32_t> albedo_texels, const HeightMap &map,
-                                                float base_strength) {
+                                                float base_strength, bool skip_unoverridden_cutout) {
     ResolvedMaterial out;
     const size_t base_count = size_t(map.width) * map.height;
     if (base_count == 0 || albedo_texels.size() < base_count) {
@@ -617,6 +679,10 @@ ResolvedMaterial MaterialOverrideStore::resolve(std::span<const uint32_t> albedo
     }
 
     if (!needs_fingerprint()) {
+        if (skip_unoverridden_cutout && has_alpha_cutout(albedo_texels, map.width, map.height)) {
+            out.skipped = true;
+            return out;
+        }
         out.texels = normal_map_from(albedo_texels, map, base_strength);
         out.width = map.width;
         out.height = map.height;
@@ -626,6 +692,11 @@ ResolvedMaterial MaterialOverrideStore::resolve(std::span<const uint32_t> albedo
     const uint64_t hash = material_fingerprint(albedo_texels, map.width, map.height);
     auto found = entries_.find(hash);
     if (found == entries_.end()) {
+        if (skip_unoverridden_cutout && has_alpha_cutout(albedo_texels, map.width, map.height)) {
+            out.skipped = true;
+            dump_texture(hash, albedo_texels, map.width, map.height, out);
+            return out;
+        }
         out.texels = normal_map_from(albedo_texels, map, base_strength);
         out.width = map.width;
         out.height = map.height;
@@ -644,7 +715,8 @@ ResolvedMaterial MaterialOverrideStore::resolve(std::span<const uint32_t> albedo
     }
 
     out.params.strength_scale_256 =
-        uint16_t(std::clamp(std::lround(rule.normal_strength * 256.0f), 0L, 4096L));
+        uint16_t(std::clamp(std::lround(rule.normal_strength * 256.0f), 0L, 4095L));
+    out.params.profile = uint8_t(rule.profile) & 0xFu;
     out.params.metallic = uint8_t(std::clamp(std::lround(rule.metallic * 255.0f), 0L, 255L));
     out.params.alpha_is_metallic = rule.alpha_is_metallic ? 1 : 0;
 
@@ -693,7 +765,9 @@ ResolvedMaterial MaterialOverrideStore::resolve(std::span<const uint32_t> albedo
                                                                   map.across, map.down);
                             }
                         }
-                        proc = normal_map_from_masked(albedo_texels, base_mask, map, base_strength);
+                        // Pass seam_carve into masked dielectric derivation (roughness_bias is applied once below)
+                        const MaterialAdjust masked_adjust = {0.0f, 1.0f, entry.has_rule ? rule.adjust.seam_carve : 0.0f};
+                        proc = normal_map_from_masked(albedo_texels, base_mask, map, base_strength, masked_adjust);
                     } else {
                         proc = normal_map_from(albedo_texels, map, base_strength);
                     }

@@ -4,9 +4,9 @@
 // (VRAM-address independent, formatted as 16 lowercase hex digits).
 //
 // Override directory (KF4_SCN_MAT_DIR, or <data_dir>/materials):
-//   - materials.json: per-hash presets ("default", "dirt", "stone", "wet_stone", "wood", "metal", "emissive")
-//     and parameter overrides ("roughness_bias", "specular_scale", "normal_strength", "metallic",
-//     "alpha_is_metallic", "skip").
+//   - materials.json: per-hash presets ("default", "dry_stone", "stone", "wet_stone", "wood", "metal", "rusted_iron",
+//     "dirt", "cloth", "scales", "leather", "emissive") and parameter overrides ("profile", "roughness_bias",
+//     "specular_scale", "seam_carve", "normal_strength", "metallic", "alpha_is_metallic", "skip").
 //   - Authored sidecar maps (1x, 2x, or 4x the game texture dimensions):
 //       <hash>_mat.png or <hash>.png       packed RGBA8 (R=Nx, G=Ny, B=roughness, A=specular or metallic)
 //       <hash>_normal.png                  tangent-space normal map (R=Nx, G=Ny)
@@ -32,11 +32,22 @@
 
 namespace scn {
 
+// Surface shading profile packed into bits 12..15 of push.dest_offset[1] (zero extra VRAM or push constants).
+enum class MaterialProfile : uint8_t {
+    dry_stone = 0, // default: Oren-Nayar rough stone/masonry, restrained sky specular, crisp firelight edge glints
+    wet_stone = 1, // darkened wet porosity + thin low-roughness water clearcoat lobe
+    wood = 2,      // warm albedo-tinted satin sheen + elongated wood-fiber micro-detail
+    metal = 3,     // conductor metal on metallic pixels + dead-matte Oren-Nayar oxide on non-metallic rust
+    dirt = 4,      // pure Oren-Nayar matte soil/cloth, zero dielectric specular
+    scales = 5,    // soft wrapped diffuse + waxy-leathery specular for reptilian scales and leather
+};
+
 // Compact per-texture material metadata carried on SampledTexture / BoundTexture into push.dest_offset[1].
 struct MaterialShaderParams {
-    uint16_t strength_scale_256 = 256; // 256 = 1.0x multiplier on slider strength
+    uint16_t strength_scale_256 = 256; // 256 = 1.0x multiplier on slider strength (packed into 12 bits: 0..4095)
+    uint8_t profile = 0;               // MaterialProfile (0..15, packed into bits 12..15)
     uint8_t metallic = 0;              // 0..255 uniform metallic (used when alpha_is_metallic == 0)
-    uint8_t alpha_is_metallic = 0;     // 1: material map A channel holds per-texel metallic (dielectric F0 = 0.04)
+    uint8_t alpha_is_metallic = 0;     // 1: material map A channel holds per-texel metallic
 };
 
 // Resolved per-texture material rule from preset and/or explicit JSON parameters.
@@ -46,6 +57,7 @@ struct MaterialRule {
     float metallic = 0.0f;
     bool alpha_is_metallic = false;
     bool skip = false; // true: disable bump & specular (e.g. emissive lava/runes)
+    MaterialProfile profile = MaterialProfile::dry_stone;
 };
 
 // Result of MaterialOverrideStore::resolve for one texture.
@@ -67,8 +79,12 @@ std::string material_fingerprint_hex(uint64_t fingerprint);
 // Parses a 16-character hexadecimal fingerprint string. Returns false if malformed.
 bool material_fingerprint_parse(std::string_view hex, uint64_t &out);
 
-// Populates rule defaults for a named preset ("default", "dirt", "stone", "wet_stone", "wood", "metal", "emissive").
+// Populates rule defaults for a named preset ("default", "dry_stone", "stone", "wet_stone", "wood", "metal",
+// "rusted_iron", "dirt", "cloth", "scales", "leather", "emissive").
 bool material_preset_apply(std::string_view name, MaterialRule &rule);
+
+// Parses a material shader profile name ("dry_stone", "wet_stone", "wood", "metal", "dirt", "scales").
+bool material_profile_parse(std::string_view name, MaterialProfile &out);
 
 // Compressed RGBA8 PNG I/O (uses miniz from libchdr). Reader supports 8-bit and 16-bit non-interlaced PNGs.
 bool material_png_write_rgba(const std::filesystem::path &path, std::span<const uint32_t> rgba, uint32_t width,
@@ -92,8 +108,11 @@ public:
     }
 
     // Resolves the level-0 packed RGBA8 material map and shader parameters for a texture.
+    // When skip_unoverridden_cutout is true, non-overridden textures with >= 3% alpha-cutout texels (e.g. foliage
+    // cards) are skipped instead of receiving glossy procedural PBR.
     // Dumps <hash>.png and <hash>_mat.png once per unique fingerprint when dump_dir is configured.
-    ResolvedMaterial resolve(std::span<const uint32_t> albedo_texels, const HeightMap &map, float base_strength);
+    ResolvedMaterial resolve(std::span<const uint32_t> albedo_texels, const HeightMap &map, float base_strength,
+                             bool skip_unoverridden_cutout = false);
 
 private:
     struct Entry {
